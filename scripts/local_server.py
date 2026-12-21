@@ -59,6 +59,20 @@ class LocalWasteLensState:
         self.last_digest: dict = {"subject": "", "body": ""}
         self.last_pipeline: list[dict] = []
         self.reclaimed_total: float = 0.0
+        self.policies: dict = {
+            "ec2CpuThreshold": 5.0,
+            "snapshotMinAgeDays": 90,
+            "ignoreTagKey": "wastelens:ignore",
+            "monthlyBudgetCap": 200.0,
+            "enabledDetectors": {
+                "ebs_unattached": True,
+                "eip_unassociated": True,
+                "snapshot_orphaned": True,
+                "ec2_idle": True,
+                "elb_idle": True,
+                "rds_idle": True,
+            },
+        }
         self._seed_counter = 0
         self._subnets: list[str] = []
 
@@ -288,26 +302,44 @@ class LocalWasteLensState:
         pipeline: list[dict] = []
 
         t0 = time.perf_counter()
-        detector_runs = [
-            lambda: find_unattached_volumes(ec2=self.ec2),
-            lambda: find_unassociated_eips(ec2=self.ec2),
-            lambda: find_old_snapshots(ec2=self.ec2, sts=self.sts, now=future_now),
-            lambda: find_idle_instances(ec2=self.ec2, cloudwatch=self.cw),
-            lambda: find_idle_load_balancers(elbv2=self.elbv2, cloudwatch=self.cw),
-            lambda: find_idle_rds_instances(rds=self.rds, cloudwatch=self.cw),
+        enabled = self.policies.get("enabledDetectors", {})
+        cpu_thresh = float(self.policies.get("ec2CpuThreshold", 5.0))
+        snap_age = int(self.policies.get("snapshotMinAgeDays", 90))
+        all_runs = [
+            ("ebs_unattached", lambda: find_unattached_volumes(ec2=self.ec2)),
+            ("eip_unassociated", lambda: find_unassociated_eips(ec2=self.ec2)),
+            (
+                "snapshot_orphaned",
+                lambda: find_old_snapshots(
+                    ec2=self.ec2, sts=self.sts, min_age_days=snap_age, now=future_now
+                ),
+            ),
+            (
+                "ec2_idle",
+                lambda: find_idle_instances(
+                    ec2=self.ec2, cloudwatch=self.cw, cpu_threshold=cpu_thresh
+                ),
+            ),
+            ("elb_idle", lambda: find_idle_load_balancers(elbv2=self.elbv2, cloudwatch=self.cw)),
+            ("rds_idle", lambda: find_idle_rds_instances(rds=self.rds, cloudwatch=self.cw)),
         ]
+        detector_runs = [fn for name, fn in all_runs if enabled.get(name, True)]
         findings: list[dict] = []
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for batch in pool.map(lambda fn: fn(), detector_runs):
-                findings.extend(batch)
+        if detector_runs:
+            with ThreadPoolExecutor(max_workers=len(detector_runs)) as pool:
+                for batch in pool.map(lambda fn: fn(), detector_runs):
+                    findings.extend(batch)
         det_ms = round((time.perf_counter() - t0) * 1000)
         pipeline.append(
             {
                 "id": "detectors",
-                "label": "Parallel Detectors (6)",
+                "label": f"Parallel Detectors ({len(detector_runs)})",
                 "status": "completed",
                 "durationMs": det_ms,
-                "detail": f"Found {len(findings)} idle resources across 6 AWS services",
+                "detail": (
+                    f"Found {len(findings)} idle resources across "
+                    f"{len(detector_runs)} enabled services"
+                ),
             }
         )
 
@@ -512,6 +544,9 @@ def make_handler(state: LocalWasteLensState):
             if path == "/pipeline/latest":
                 self._send_json(200, {"steps": state.last_pipeline})
                 return
+            if path == "/policies":
+                self._send_json(200, state.policies)
+                return
 
             resp = handle_api(
                 {"httpMethod": "GET", "path": path},
@@ -527,6 +562,28 @@ def make_handler(state: LocalWasteLensState):
 
             if path == "/scans/run":
                 self._send_json(200, state.run_scan())
+                return
+
+            if path == "/policies":
+                if "ec2CpuThreshold" in body:
+                    state.policies["ec2CpuThreshold"] = max(
+                        0.5, min(90.0, float(body["ec2CpuThreshold"]))
+                    )
+                if "snapshotMinAgeDays" in body:
+                    state.policies["snapshotMinAgeDays"] = max(
+                        1, min(365, int(body["snapshotMinAgeDays"]))
+                    )
+                if isinstance(body.get("enabledDetectors"), dict):
+                    state.policies["enabledDetectors"].update(
+                        {str(k): bool(v) for k, v in body["enabledDetectors"].items()}
+                    )
+                state._log(
+                    "POLICY",
+                    f"Updated scan policy: CPU<{state.policies['ec2CpuThreshold']}%, "
+                    f"Snap>{state.policies['snapshotMinAgeDays']}d",
+                )
+                scan = state.run_scan() if body.get("rescan") else None
+                self._send_json(200, {"policies": state.policies, "scan": scan})
                 return
 
             if path == "/demo/seed":

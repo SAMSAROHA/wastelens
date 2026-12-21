@@ -5,6 +5,7 @@ import type {
   DigestPreview,
   FindingsResponse,
   PipelineStep,
+  PolicyConfig,
   ScanSummary,
 } from '@/types/wastelens'
 
@@ -118,4 +119,19 @@ export async function getActivity(config: AppConfig): Promise<ActivityEvent[]> {
 
 export function getDigest(config: AppConfig): Promise<DigestPreview> {
   return requestJson<DigestPreview>(`${config.apiUrl}/digest`)
+}
+
+export function getPolicies(config: AppConfig): Promise<PolicyConfig> {
+  return requestJson<PolicyConfig>(`${config.apiUrl}/policies`)
+}
+
+export function updatePolicies(
+  config: AppConfig,
+  payload: Partial<PolicyConfig> & { rescan?: boolean }
+): Promise<{ policies: PolicyConfig }> {
+  return requestJson<{ policies: PolicyConfig }>(`${config.apiUrl}/policies`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
 }

@@ -79,3 +79,11 @@ export interface ActionResponse {
   finding: Finding
   cleanup?: CleanupResult | null
 }
+
+export interface PolicyConfig {
+  ec2CpuThreshold: number
+  snapshotMinAgeDays: number
+  ignoreTagKey: string
+  monthlyBudgetCap: number
+  enabledDetectors: Record<string, boolean>
+}

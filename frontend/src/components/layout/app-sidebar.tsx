@@ -1,13 +1,4 @@
-import {
-  BellRing,
-  Building2,
-  FileSliders,
-  Lock,
-  LogOut,
-  ShieldAlert,
-  ShieldCheck,
-  Wallet,
-} from 'lucide-react'
+import { Building2, LogOut, ShieldAlert, ShieldCheck } from 'lucide-react'
 import { notifyRestricted } from '@/lib/restricted'
 import { useLayout } from '@/context/layout-provider'
 import { useWasteLens } from '@/context/wastelens-provider'
@@ -17,8 +8,6 @@ import {
   Sidebar,
   SidebarContent,
   SidebarFooter,
-  SidebarGroup,
-  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
@@ -28,24 +17,6 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { sidebarData } from './data/sidebar-data'
 import { NavGroup } from './nav-group'
-
-const RESTRICTED_MODULES = [
-  {
-    title: 'Policies & Rules',
-    icon: FileSliders,
-    note: 'Custom idle thresholds (CPU %, snapshot age, ignore tags) require Admin role.',
-  },
-  {
-    title: 'Budgets & Alerts',
-    icon: Wallet,
-    note: 'AWS Budgets and Slack/PagerDuty alert routing require Admin role.',
-  },
-  {
-    title: 'Integrations',
-    icon: BellRing,
-    note: 'Connecting AWS Organizations, Jira, or Slack requires Admin role.',
-  },
-]
 
 export function AppSidebar() {
   const { collapsible, variant } = useLayout()
@@ -88,32 +59,6 @@ export function AppSidebar() {
         {sidebarData.navGroups.map((props) => (
           <NavGroup key={props.title} {...props} />
         ))}
-
-        {config?.demoMode && (
-          <SidebarGroup>
-            <SidebarGroupLabel className='text-[10px] uppercase tracking-wider text-sidebar-foreground/50'>
-              Governance
-            </SidebarGroupLabel>
-            <SidebarMenu>
-              {RESTRICTED_MODULES.map((item) => {
-                const Icon = item.icon
-                return (
-                  <SidebarMenuItem key={item.title}>
-                    <SidebarMenuButton
-                      tooltip={`${item.title} (Restricted)`}
-                      className='text-sidebar-foreground/60 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground'
-                      onClick={() => notifyRestricted(item.title, item.note)}
-                    >
-                      <Icon className='size-4' />
-                      <span className='flex-1 truncate'>{item.title}</span>
-                      <Lock className='size-3 opacity-60' />
-                    </SidebarMenuButton>
-                  </SidebarMenuItem>
-                )
-              })}
-            </SidebarMenu>
-          </SidebarGroup>
-        )}
       </SidebarContent>
 
       <SidebarFooter className='gap-2 border-t border-sidebar-border/70 p-3'>
