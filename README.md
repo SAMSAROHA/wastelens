@@ -1,81 +1,200 @@
+<div align="center">
+
 # WasteLens
 
-**See the small leaks in your AWS bill, and plug them.**
+### Serverless AWS FinOps & Idle-Resource Remediation Platform
 
-WasteLens is a serverless AWS FinOps platform that scans an account across 6 AWS services, calculates deterministic monthly savings, explains findings in plain English using Amazon Bedrock, and lets engineers preview or approve safe, dry-run-first remediations from a Cognito-protected React + shadcn/ui dashboard.
+*Detect forgotten cloud resources, calculate deterministic monthly savings, and remediate safely with dry-run defaults and automated safety snapshots.*
 
-It runs **both** as a full offline interactive demo (backed by `moto`'s in-memory AWS mock—no AWS account required) and as a production serverless AWS stack via `cdk deploy`.
+[![CI](https://github.com/SAMSAROHA/wastelens/actions/workflows/ci.yml/badge.svg)](https://github.com/SAMSAROHA/wastelens/actions/workflows/ci.yml)
+[![Python 3.12](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![AWS CDK](https://img.shields.io/badge/AWS%20CDK-v2-FF9900?logo=amazonaws&logoColor=white)](https://aws.amazon.com/cdk/)
+[![React 19](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5%2F6-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](LICENSE)
 
-## Problem
-Idle and forgotten AWS resources—unattached EBS volumes, unassociated Elastic IPs, orphaned snapshots, low-CPU EC2 instances, unused load balancers, and idle RDS databases—quietly add 10–30% to cloud bills. Each leak is small enough that nobody owns it.
+[Architecture](#architecture) · [How It Works](#how-remediation-works) · [Detectors](#supported-aws-detectors) · [Offline Demo](#1-run-the-offline-interactive-demo) · [Deploy to AWS](#2-deploy-to-aws)
+
+</div>
+
+---
+
+## Why WasteLens?
+
+Companies routinely lose **10–30% of their AWS bill** to small, forgotten resources—unattached EBS volumes, unassociated Elastic IPs, orphaned snapshots, idle dev EC2 instances, unused load balancers, and zero-connection RDS databases. Each leak is too small to justify a dedicated engineering sprint, so they accumulate quietly.
+
+**WasteLens** automates discovery across 6 AWS services, computes **deterministic monthly savings in Python** (never hallucinated by an LLM), enriches findings with **Amazon Bedrock** in production, and gives engineers a **Cognito-protected enterprise console** to preview or safely remediate waste with a single click.
+
+---
 
 ## Architecture
 
 ```mermaid
-flowchart LR
-  EB[EventBridge Daily Rule] --> SF[Step Functions State Machine]
-  SF -->|Parallel Map| D[Detector Lambdas x6]
-  D -->|Read-Only IAM Role| AWS[(AWS Account)]
-  D --> ST[Store Lambda]
-  ST --> DDB[(DynamoDB: Findings & Scans)]
-  ST --> EX[Explain Lambda]
-  EX -->|InvokeModel| BR[Amazon Bedrock]
-  EX --> DDB
-  EX --> DG[Digest Lambda]
-  DG --> SNS[SNS Email Digest]
-  UI[S3 + CloudFront React UI] -->|Cognito JWT| API[API Gateway + API Lambda]
-  API --> DDB
-  API -->|Approve / Bulk| CL[Cleanup Lambda: Dry-Run / Snapshot + Remediate]
-  API -->|POST /scans/run| SF
+flowchart TB
+    subgraph Trigger["Scheduled or On-Demand Trigger"]
+        EB["EventBridge Daily Rule<br/>(Optional Schedule)"]
+        UI_RUN["Dashboard: Run Scan<br/>(POST /scans/run)"]
+    end
+
+    subgraph Orchestration["AWS Step Functions State Machine"]
+        MAP["Parallel Map<br/>(6 AWS Detectors)"]
+        STORE["Store Lambda<br/>(Deterministic Pricing)"]
+        EXPLAIN["Explain Lambda<br/>(Amazon Bedrock)"]
+        DIGEST["Digest Lambda<br/>(SNS Summary)"]
+        MAP --> STORE --> EXPLAIN --> DIGEST
+    end
+
+    subgraph TargetAWS["Target AWS Account (Read-Only ScannerRole)"]
+        EC2["EC2 / EBS / EIP / Snapshots"]
+        CW["CloudWatch Metrics"]
+        ELB["ALB / NLB"]
+        RDS["RDS Databases"]
+    end
+
+    subgraph DataAndNotify["Storage & Alerts"]
+        DDB[("DynamoDB<br/>Findings & Scans")]
+        BR["Amazon Bedrock<br/>(Claude)"]
+        SNS["SNS Email Digest"]
+    end
+
+    subgraph WebApp["Enterprise FinOps Console"]
+        CF["CloudFront + S3 (OAC)<br/>React 19 + shadcn/ui"]
+        COG["Amazon Cognito<br/>(JWT Authorizer)"]
+        APIGW["API Gateway REST API<br/>(CloudFront-Scoped CORS)"]
+        APIFN["API Lambda"]
+        CLEAN["Cleanup Lambda<br/>(Dry-Run + Safety Snapshot)"]
+    end
+
+    EB --> MAP
+    UI_RUN --> MAP
+    MAP -. "Describe* / GetMetricStatistics" .-> EC2 & CW & ELB & RDS
+    STORE --> DDB
+    EXPLAIN --> BR
+    EXPLAIN --> DDB
+    DIGEST --> SNS
+
+    CF --> COG
+    CF --> APIGW
+    APIGW --> APIFN
+    APIFN --> DDB
+    APIFN --> UI_RUN
+    APIFN --> CLEAN
+    CLEAN -. "IAM Tag Guard:<br/>wastelens:ignore != true" .-> EC2 & ELB & RDS
+    CLEAN --> DDB
 ```
 
-## Detectors (6 Core AWS Services)
-| Service | Detector | Signal | Remediation |
-|---|---|---|---|
-| **EBS** | `ebs_unattached` | Volume status = `available` | Safety snapshot → Delete volume |
-| **Elastic IP** | `eip_unassociated` | No `AssociationId` | Release Elastic IP |
-| **Snapshots** | `snapshot_orphaned` | Age > 90 days & source volume deleted | Delete snapshot |
-| **EC2** | `ec2_idle` | Running & avg CPU < 5% over 7 days | Tag timestamp → Stop instance |
-| **ALB / NLB** | `elb_idle` | 0 requests / active flows over 7 days | Delete load balancer |
-| **RDS** | `rds_idle` | Available & 0 `DatabaseConnections` over 7 days | Stop DB instance |
+> For a deep dive into IAM role boundaries, DynamoDB access patterns, and design trade-offs, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Key Engineering & Security Decisions
-- **Deterministic cost math (`src/pricing.py`):** LLMs hallucinate numbers. All dollar estimates are computed deterministically in Python; Bedrock is scoped strictly to plain-English explanations and risk ratings (and gated in local demo mode).
-- **Least-privilege IAM + defense-in-depth tag guard:** `ScannerRole` is strictly read-only. `CleanupRole` is isolated and enforces `StringNotEquals: {"aws:ResourceTag/wastelens:ignore": "true"}` directly in IAM on all destructive actions.
-- **Dry-run by default:** `DRY_RUN=true` on `CleanupFn` by default; EBS cleanup always creates a safety snapshot before deleting.
-- **Scoped CORS & Cognito auth:** API Gateway uses a Cognito User Pool authorizer and scopes CORS headers (including 4XX/5XX Gateway Responses) to the CloudFront origin.
-- **Enterprise FinOps UI:** Built with Vite, React 19, TypeScript, Tailwind CSS v4, shadcn/ui, TanStack Table/Router/Query, and Recharts (inline sparklines, cost trajectory charts, bulk actions, CSV/JSON export, copyable AWS CLI commands, and audit log).
+---
 
-## Project Layout
-- `infra/` — AWS CDK (Python) stack (`WasteLensStack`)
-- `src/detectors/` — Pure detector functions (`ebs.py`, `eip.py`, `snapshots.py`, `ec2_idle.py`, `elb_idle.py`, `rds_idle.py`)
-- `src/handlers/` — Lambda handlers (`scan`, `store`, `explain`, `digest`, `api`, `cleanup`)
-- `src/pricing.py` — Deterministic monthly USD cost lookups
-- `src/prompts.py` — Bedrock prompt templates & fallback explanations
-- `frontend/` — React + TypeScript + shadcn/ui FinOps console
-- `scripts/` — `local_server.py` (moto demo), `seed_waste.py`, `teardown.py`, `deploy_frontend.py`
-- `tests/` — 24 `pytest` + `moto` unit tests + CDK assertions
+## How Remediation Works
+
+Every destructive action is gated behind **human approval**, **dry-run defaults**, **safety snapshots**, and an **IAM tag condition** (`aws:ResourceTag/wastelens:ignore != true`).
+
+```mermaid
+sequenceDiagram
+    actor Eng as Engineer
+    participant UI as WasteLens Console (CloudFront)
+    participant API as API Gateway + Cognito
+    participant DDB as DynamoDB (Findings)
+    participant CL as Cleanup Lambda (CleanupRole)
+    participant AWS as AWS Resources
+
+    Eng->>UI: Click "Preview" or "Remediate"
+    UI->>API: POST /findings/{id}/approve (JWT)
+    API->>DDB: Verify finding & mark approved
+    API->>CL: Invoke CleanupFn
+    CL->>AWS: Check wastelens:ignore=true tag
+    alt DRY_RUN = true (Default)
+        CL-->>API: Return planned steps (no mutation)
+        API-->>UI: Show dry-run preview & log event
+    else DRY_RUN = false (Live Remediation)
+        CL->>AWS: Create EBS safety snapshot (if volume)
+        CL->>AWS: Delete / Release / Stop resource
+        CL->>DDB: Update status = "cleaned"
+        CL-->>API: Return snapshotId & confirmation
+        API-->>UI: Update savings counter & audit log
+    end
+```
+
+---
+
+## Supported AWS Detectors
+
+| Service | Detector ID | Detection Signal | Pricing Basis (`src/pricing.py`) | Safe Remediation |
+|---|---|---|---|---|
+| **EBS Volumes** | `ebs_unattached` | Volume status = `available` | \$0.08/GB-mo (`gp3`), \$0.10 (`gp2`) | Safety snapshot → Delete volume |
+| **Elastic IPs** | `eip_unassociated` | Allocated with no `AssociationId` | \$3.65/mo (`$0.005/hr × 730h`) | Release Elastic IP |
+| **Snapshots** | `snapshot_orphaned` | Age > 90 days & source volume deleted | \$0.05/GB-mo | Delete snapshot |
+| **EC2 Instances** | `ec2_idle` | Running & avg CPU < 5% (7d CloudWatch) | On-demand hourly × 730h | Tag timestamp → Stop instance |
+| **Load Balancers** | `elb_idle` | 0 requests / active flows (7d CloudWatch) | \$16.43/mo fixed LCU baseline | Delete ALB/NLB |
+| **RDS Databases** | `rds_idle` | Available & 0 `DatabaseConnections` (7d) | Instance class hourly × 730h | Stop DB instance |
+
+---
+
+## Dual-Mode Execution: Offline Demo vs. Production AWS
+
+| Capability | Offline Interactive Demo (`local_server.py`) | Production AWS (`cdk deploy`) |
+|---|---|---|
+| **AWS Backend** | In-memory `moto` AWS mock (fresh slate each restart) | Live AWS Account (EC2, CW, ELBv2, RDS, DDB, SNS) |
+| **Detectors & Pricing** | All 6 real Python detectors run in parallel | Step Functions `Map` invoking `ScanFn` |
+| **Remediation & Snapshots** | Real `cleanup_handler.py` (Dry-Run + Live Moto cleanup) | Isolated `CleanupRole` with IAM tag guard |
+| **Amazon Bedrock AI** | Intentionally gated (RBAC access notice) | Live Claude explanations + deterministic fallback |
+| **Auth & Hosting** | Local sandbox mode (no login needed) | Cognito User Pool JWT + S3/CloudFront (OAC) |
+
+---
 
 ## Quickstart
 
-### 1. Local Interactive Demo (Offline — No AWS Account Required)
-Runs all 6 real Python detectors, deterministic pricing, DynamoDB storage, bulk remediation, SNS digest preview, and historical scan analytics against `moto`'s in-memory AWS mock:
+### 1. Run the Offline Interactive Demo (No AWS Account Required)
 
 ```bash
-# Setup Python environment
+# 1. Create Python virtual environment and install dependencies
 python -m venv .venv
 # Windows: .venv\Scripts\activate  |  Linux/macOS: source .venv/bin/activate
 pip install -r requirements-dev.txt
 
-# Terminal 1: Start local moto-backed API (fresh seeded state on each launch)
+# 2. Terminal 1 — Start the local moto-backed API (seeds all 6 AWS services + scan history)
 python -m scripts.local_server --port 8000
 
-# Terminal 2: Start React dashboard
+# 3. Terminal 2 — Start the React FinOps Console
 cd frontend && pnpm install && pnpm dev
 ```
-Open **http://localhost:5173** to inspect findings, toggle **Dry-Run** vs. **Live Cleanup**, run bulk actions, export CSV/JSON, view Recharts analytics, and inspect the audit log.
 
-### 2. Tests, Linting & CDK Synth
+Open **http://localhost:5173** to explore:
+- **Findings Console:** Inline Recharts sparkline, interactive category filter bar, segmented status tabs, proportional cost bars, bulk actions, CSV/JSON export, and copyable AWS CLI commands.
+- **Analytics:** 14-day Monthly Waste vs. Reclaimed Savings area chart, per-service bar chart, and scan history table.
+- **Audit Log:** Filterable timeline of scans, dry-run previews, safety snapshots, and remediations.
+
+### 2. Deploy to AWS
+
+**Prerequisites:** Python 3.11+, Node.js 20+, `pnpm`, AWS CLI configured (`cdk bootstrap` run), and Amazon Bedrock model access enabled.
+
+```bash
+# Deploy the full serverless stack
+cdk deploy -c alert_email=you@example.com
+
+# Build frontend, inject stack outputs into config.json, upload to S3 & invalidate CloudFront
+python scripts/deploy_frontend.py
+```
+
+Optional CDK context flags:
+- `-c dry_run=false` — enable live remediation (defaults to `true`)
+- `-c enable_schedule=true` — enable the daily EventBridge scan rule (defaults to `false`)
+- `-c model_id=<bedrock-model-id>` — override the Bedrock model ID
+
+### 3. Seed & Teardown Test Waste in AWS
+
+> **Cost Warning:** `seed_waste.py` provisions real AWS resources (small `gp3` volumes, Elastic IPs, snapshot, `t3.nano` EC2). Always run `teardown.py` when finished.
+
+```bash
+python scripts/seed_waste.py
+# Trigger a scan from the dashboard or Step Functions console
+python scripts/teardown.py
+```
+
+### 4. Tests, Linting & Stack Verification
+
 ```bash
 ruff check .
 pytest -v
@@ -83,32 +202,46 @@ cdk synth
 cd frontend && pnpm run lint && pnpm run build
 ```
 
-### 3. Deploy to AWS
-Prerequisites: AWS CLI configured, `cdk bootstrap` completed, and Bedrock model access enabled.
+### Full AWS Teardown
 
-```bash
-cdk deploy -c alert_email=you@example.com
-python scripts/deploy_frontend.py
-```
-Optional CDK context flags:
-- `-c dry_run=false` to enable live cleanup (defaults to `true`)
-- `-c enable_schedule=true` to enable the daily EventBridge rule (defaults to `false`)
-- `-c model_id=<bedrock-model-id>` to override the Bedrock model
-
-### 4. Seed & Teardown Demo Waste in AWS
-> **Cost Warning:** `seed_waste.py` provisions real AWS resources (small gp3 volumes, Elastic IPs, snapshot, `t3.nano` EC2). Always run `teardown.py` when finished.
-
-```bash
-python scripts/seed_waste.py
-# Run scan from the WasteLens dashboard or Step Functions console
-python scripts/teardown.py
-```
-
-### Full Stack Teardown
 ```bash
 python scripts/teardown.py
 cdk destroy
 ```
 
-## Estimated Running Cost (AWS)
-When idle (on-demand DynamoDB, Lambda free tier, S3 + CloudFront free tier, schedule disabled by default): **< \$1/month** excluding any demo resources you intentionally seed.
+---
+
+## Repository Structure
+
+```text
+wastelens/
+├── app.py                        # AWS CDK application entry point
+├── infra/wastelens_stack.py      # Full serverless CDK stack (DDB, IAM, SFN, API, Cognito, CF)
+├── src/
+│   ├── detectors/                # 6 pure Python detectors (ebs, eip, snapshots, ec2, elb, rds)
+│   ├── handlers/                 # Lambda handlers (scan, store, explain, digest, api, cleanup)
+│   ├── pricing.py                # Deterministic monthly USD pricing engine
+│   └── prompts.py                # Bedrock prompt templates + fallback explanations
+├── frontend/                     # React 19 + TypeScript + Tailwind v4 + shadcn/ui + Recharts
+├── scripts/
+│   ├── local_server.py           # Offline moto-backed interactive demo server
+│   ├── seed_waste.py             # Provision tagged AWS demo waste
+│   ├── teardown.py               # Delete all wastelens:demo=true resources
+│   └── deploy_frontend.py        # Build, configure, upload to S3 & invalidate CloudFront
+├── tests/                        # 24 pytest + moto unit tests & CDK assertions
+├── docs/
+│   ├── ARCHITECTURE.md           # Deep-dive design decisions, IAM & DynamoDB schema
+│   ├── PLAN.md                   # Original 5-day build plan
+│   └── RESUME.md                 # Resume bullet points & 60-second demo script
+└── .github/workflows/ci.yml      # GitHub Actions CI (ruff, pytest, cdk synth, frontend build)
+```
+
+---
+
+## Estimated AWS Running Cost
+
+When idle (on-demand DynamoDB, Lambda free tier, S3 + CloudFront free tier, schedule disabled by default): **< \$1/month**, excluding any demo EC2/EIP resources you intentionally seed.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
