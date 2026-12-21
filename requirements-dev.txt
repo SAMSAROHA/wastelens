@@ -1,0 +1,6 @@
+boto3
+moto[ec2,cloudwatch,dynamodb,sns]
+pytest
+ruff
+aws-cdk-lib
+constructs

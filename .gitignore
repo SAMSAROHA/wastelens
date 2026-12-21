@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+cdk.out/
+*.pyc
+.env
+.pytest_cache/
+.ruff_cache/
+frontend/node_modules/
+frontend/dist/
+frontend-old/
+*.log

@@ -1,0 +1,17 @@
+[project]
+name = "wastelens"
+version = "0.1.0"
+description = "Serverless AWS idle-resource and cost-leak finder"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["cdk.out", "frontend", "frontend-old"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
