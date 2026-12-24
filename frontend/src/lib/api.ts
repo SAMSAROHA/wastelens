@@ -90,7 +90,7 @@ export function bulkActOnFindings(
   config: AppConfig,
   token: string,
   findingIds: string[],
-  action: 'approve' | 'ignore',
+  action: 'approve' | 'ignore' | 'quarantine',
   dryRun: boolean
 ): Promise<{ processed: number }> {
   return requestJson<{ processed: number }>(`${config.apiUrl}/findings/bulk`, {
@@ -98,6 +98,49 @@ export function bulkActOnFindings(
     headers: buildHeaders(config, token),
     body: JSON.stringify({ findingIds, action, dryRun }),
   })
+}
+
+export function quarantineFinding(
+  config: AppConfig,
+  token: string,
+  findingId: string
+): Promise<ActionResponse> {
+  return requestJson<ActionResponse>(
+    `${config.apiUrl}/findings/${encodeURIComponent(findingId)}/quarantine`,
+    {
+      method: 'POST',
+      headers: buildHeaders(config, token),
+    }
+  )
+}
+
+export function restoreFinding(
+  config: AppConfig,
+  token: string,
+  findingId: string
+): Promise<ActionResponse> {
+  return requestJson<ActionResponse>(
+    `${config.apiUrl}/findings/${encodeURIComponent(findingId)}/restore`,
+    {
+      method: 'POST',
+      headers: buildHeaders(config, token),
+    }
+  )
+}
+
+export function sweepQuarantine(
+  config: AppConfig,
+  dryRun: boolean,
+  fastForwardDays = 7
+): Promise<{ expiredCount: number; processed: number }> {
+  return requestJson<{ expiredCount: number; processed: number }>(
+    `${config.apiUrl}/quarantine/sweep`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun, fastForwardDays }),
+    }
+  )
 }
 
 export function requestAiAnalysis(

@@ -3,7 +3,8 @@ from datetime import UTC, datetime, timedelta
 
 import boto3
 
-from src.detectors.common import get_region, is_ignored
+from src.detectors.common import get_region, is_ignored, tags_to_dict
+from src.preflight import analyze_preflight
 from src.pricing import snapshot_monthly_cost
 
 DEFAULT_MIN_AGE_DAYS = 90
@@ -50,17 +51,19 @@ def find_old_snapshots(
                 continue
             size_gb = snap.get("VolumeSize", 0)
             age_days = ((now or datetime.now(UTC)) - start_time).days
-            findings.append(
-                {
-                    "type": "snapshot_orphaned",
-                    "resourceId": snap["SnapshotId"],
-                    "region": region,
-                    "monthlyCost": snapshot_monthly_cost(size_gb),
-                    "details": {
-                        "volumeSizeGb": size_gb,
-                        "sourceVolumeId": vol_id,
-                        "ageDays": age_days,
-                    },
-                }
-            )
+            tag_map = tags_to_dict(snap.get("Tags"))
+            finding = {
+                "type": "snapshot_orphaned",
+                "resourceId": snap["SnapshotId"],
+                "region": region,
+                "monthlyCost": snapshot_monthly_cost(size_gb),
+                "details": {
+                    "name": tag_map.get("Name", ""),
+                    "volumeSizeGb": size_gb,
+                    "sourceVolumeId": vol_id,
+                    "ageDays": age_days,
+                },
+            }
+            finding["preflight"] = analyze_preflight(finding, tags=tag_map, ec2=ec2)
+            findings.append(finding)
     return findings

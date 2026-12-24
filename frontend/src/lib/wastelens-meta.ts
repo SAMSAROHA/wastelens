@@ -1,4 +1,4 @@
-import type { Finding } from '@/types/wastelens'
+import type { Finding, ParkingOption } from '@/types/wastelens'
 
 export const RESOURCE_TYPES: Record<
   string,
@@ -58,6 +58,32 @@ export function buildCliCommand(f: Finding): string {
     default:
       return `# Inspect ${f.resourceId} in AWS Console`
   }
+}
+
+export function buildParkingCliCommand(f: Finding, option: ParkingOption): string {
+  const region = f.region && f.region !== 'unknown' ? f.region : 'us-east-1'
+  const isRds = f.type === 'rds_idle'
+  const stopArn = isRds
+    ? 'arn:aws:scheduler:::aws-sdk:rds:stopDBInstance'
+    : 'arn:aws:scheduler:::aws-sdk:ec2:stopInstances'
+  const startArn = isRds
+    ? 'arn:aws:scheduler:::aws-sdk:rds:startDBInstance'
+    : 'arn:aws:scheduler:::aws-sdk:ec2:startInstances'
+  const inputJson = isRds
+    ? `{\\"DbInstanceIdentifier\\":\\"${f.resourceId}\\"}`
+    : `{\\"InstanceIds\\":[\\"${f.resourceId}\\"]}`
+  return (
+    `# Off-hours stop (${option.label})\n` +
+    `aws scheduler create-schedule --name wastelens-stop-${f.resourceId} \\\n` +
+    `  --region ${region} --schedule-expression "${option.cronStop}" \\\n` +
+    `  --flexible-time-window '{"Mode":"OFF"}' \\\n` +
+    `  --target '{"Arn":"${stopArn}","RoleArn":"<SCHEDULER_ROLE_ARN>","Input":"${inputJson}"}'\n\n` +
+    `# Morning start\n` +
+    `aws scheduler create-schedule --name wastelens-start-${f.resourceId} \\\n` +
+    `  --region ${region} --schedule-expression "${option.cronStart}" \\\n` +
+    `  --flexible-time-window '{"Mode":"OFF"}' \\\n` +
+    `  --target '{"Arn":"${startArn}","RoleArn":"<SCHEDULER_ROLE_ARN>","Input":"${inputJson}"}'`
+  )
 }
 
 function triggerDownload(filename: string, content: string, mime: string) {

@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 import boto3
 
 from src.detectors.common import get_region, is_ignored, tags_to_dict
+from src.preflight import analyze_preflight
 from src.pricing import ec2_monthly_cost
 
 DEFAULT_LOOKBACK_DAYS = 7
@@ -56,18 +57,18 @@ def find_idle_instances(
                     continue
                 instance_type = inst.get("InstanceType", "t3.medium")
                 tag_map = tags_to_dict(tags)
-                findings.append(
-                    {
-                        "type": "ec2_idle",
-                        "resourceId": instance_id,
-                        "region": region,
-                        "monthlyCost": ec2_monthly_cost(instance_type),
-                        "details": {
-                            "instanceType": instance_type,
-                            "avgCpuPct": round(avg_cpu, 2),
-                            "lookbackDays": lookback_days,
-                            "name": tag_map.get("Name", ""),
-                        },
-                    }
-                )
+                finding = {
+                    "type": "ec2_idle",
+                    "resourceId": instance_id,
+                    "region": region,
+                    "monthlyCost": ec2_monthly_cost(instance_type),
+                    "details": {
+                        "instanceType": instance_type,
+                        "avgCpuPct": round(avg_cpu, 2),
+                        "lookbackDays": lookback_days,
+                        "name": tag_map.get("Name", ""),
+                    },
+                }
+                finding["preflight"] = analyze_preflight(finding, tags=tag_map, ec2=ec2)
+                findings.append(finding)
     return findings

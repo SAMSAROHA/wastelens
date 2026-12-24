@@ -3,7 +3,8 @@ from datetime import UTC, datetime, timedelta
 
 import boto3
 
-from src.detectors.common import get_region, is_ignored
+from src.detectors.common import get_region, is_ignored, tags_to_dict
+from src.preflight import analyze_preflight
 from src.pricing import elb_monthly_cost
 
 DEFAULT_LOOKBACK_DAYS = 7
@@ -66,18 +67,19 @@ def find_idle_load_balancers(
             if traffic > 0:
                 continue
 
-            findings.append(
-                {
-                    "type": "elb_idle",
-                    "resourceId": lb["LoadBalancerName"],
-                    "region": region,
-                    "monthlyCost": elb_monthly_cost(lb_type),
-                    "details": {
-                        "loadBalancerArn": arn,
-                        "lbType": lb_type,
-                        "scheme": lb.get("Scheme", "internet-facing"),
-                        "requests7d": int(traffic),
-                    },
-                }
-            )
+            tag_map = tags_to_dict(tags)
+            finding = {
+                "type": "elb_idle",
+                "resourceId": lb["LoadBalancerName"],
+                "region": region,
+                "monthlyCost": elb_monthly_cost(lb_type),
+                "details": {
+                    "loadBalancerArn": arn,
+                    "lbType": lb_type,
+                    "scheme": lb.get("Scheme", "internet-facing"),
+                    "requests7d": int(traffic),
+                },
+            }
+            finding["preflight"] = analyze_preflight(finding, tags=tag_map, elbv2=elbv2)
+            findings.append(finding)
     return findings

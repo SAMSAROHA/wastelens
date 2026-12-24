@@ -67,7 +67,16 @@ WasteLens uses two on-demand (`PAY_PER_REQUEST`) DynamoDB tables:
 
 ---
 
-## 4. Key Engineering Trade-Offs
+## 4. Two-Phase Pre-Flight, Quarantine & Restore
+
+1. **Two-Phase Pre-Flight (`src/preflight.py`):** Pre-flight checks (IaC origin tags + AMI/Target Group/Security Group reverse dependencies + deterministic 0–99 confidence score) run at scan time for UI visibility **and re-run inside `CleanupFn` immediately before any live destructive API call**. Blocker dependencies and IaC-managed resources are refused by default to prevent outages and Terraform/CDK drift.
+2. **Lifecycle Carry-Forward (`src/handlers/store_handler.py`):** Every new scan reads the prior scan's findings to preserve `ignored`, `quarantined` (with `quarantineUntil` / `snapshotId`), and restorable `cleaned` states across rescans.
+3. **Quarantine Expiry Sweeper (`src/handlers/sweeper_handler.py`):** Daily EventBridge-triggered Lambda that checks `quarantineUntil <= now` and executes final cleanup honoring `DRY_RUN`.
+4. **Per-Type Reversibility:** EBS volumes (recreated from safety snapshot with a new Volume ID) and EC2/RDS instances (restarted) support **1-Click Restore**; Elastic IPs, Snapshots, and Load Balancers are explicitly flagged as **Irreversible** in confirmation dialogs.
+
+---
+
+## 5. Key Engineering Trade-Offs
 
 | Decision | Choice Made | Why |
 |---|---|---|

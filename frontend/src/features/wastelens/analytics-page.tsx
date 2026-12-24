@@ -72,6 +72,32 @@ export function AnalyticsPage() {
       .sort((a, b) => b.cost - a.cost)
   }, [findingsData])
 
+  const ownerBreakdown = useMemo(() => {
+    const open = (findingsData?.findings || []).filter((f) => f.status === 'open')
+    const total = open.reduce((s, f) => s + Number(f.monthlyCost || 0), 0) || 1
+    const map = new Map<
+      string,
+      { owner: string; envs: Set<string>; count: number; iac: number; cost: number }
+    >()
+    for (const f of open) {
+      const owner = f.preflight?.owner || 'unassigned'
+      const env = f.preflight?.environment || 'untagged'
+      const cur = map.get(owner) || { owner, envs: new Set<string>(), count: 0, iac: 0, cost: 0 }
+      cur.envs.add(env)
+      cur.count += 1
+      if (f.preflight?.iacManaged) cur.iac += 1
+      cur.cost += Number(f.monthlyCost || 0)
+      map.set(owner, cur)
+    }
+    return Array.from(map.values())
+      .map((r) => ({
+        ...r,
+        envsList: Array.from(r.envs).join(', '),
+        share: Math.round((r.cost / total) * 100),
+      }))
+      .sort((a, b) => b.cost - a.cost)
+  }, [findingsData])
+
   const kpis = useMemo(() => {
     const latest = scans[scans.length - 1]
     const peak = scans.reduce((m, s) => Math.max(m, Number(s.totalMonthlySavings || 0)), 0)
@@ -234,6 +260,56 @@ export function AnalyticsPage() {
               </ResponsiveContainer>
             </div>
           </div>
+        </div>
+
+        {/* Open Waste by Owner & Environment */}
+        <div className='overflow-hidden rounded-lg border border-border/70 bg-card'>
+          <div className='border-b border-border/60 px-4 py-3'>
+            <h2 className='text-sm font-semibold'>Open Waste by Owner &amp; Environment</h2>
+          </div>
+          <Table>
+            <TableHeader>
+              <TableRow className='hover:bg-transparent'>
+                <TableHead className='h-9 text-xs'>Owner / Team</TableHead>
+                <TableHead className='h-9 text-xs'>Environments</TableHead>
+                <TableHead className='h-9 text-end text-xs'>Open Findings</TableHead>
+                <TableHead className='h-9 text-end text-xs'>IaC Managed</TableHead>
+                <TableHead className='h-9 text-end text-xs'>Monthly Cost</TableHead>
+                <TableHead className='h-9 text-end text-xs'>Share</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {ownerBreakdown.map((row) => (
+                <TableRow key={row.owner} className='border-border/50'>
+                  <TableCell className='py-2.5 font-mono text-xs font-medium'>
+                    {row.owner}
+                  </TableCell>
+                  <TableCell className='py-2.5 text-xs text-muted-foreground'>
+                    {row.envsList}
+                  </TableCell>
+                  <TableCell className='py-2.5 text-end font-mono text-xs tabular-nums'>
+                    {row.count}
+                  </TableCell>
+                  <TableCell className='py-2.5 text-end font-mono text-xs text-muted-foreground tabular-nums'>
+                    {row.iac} / {row.count}
+                  </TableCell>
+                  <TableCell className='py-2.5 text-end font-mono text-xs font-medium tabular-nums'>
+                    {formatMoney(row.cost)}
+                  </TableCell>
+                  <TableCell className='py-2.5 text-end font-mono text-xs text-muted-foreground tabular-nums'>
+                    {row.share}%
+                  </TableCell>
+                </TableRow>
+              ))}
+              {ownerBreakdown.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={6} className='h-20 text-center text-xs text-muted-foreground'>
+                    No open waste attributed yet.
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
         </div>
 
         {/* Scan History Table */}

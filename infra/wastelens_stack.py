@@ -112,9 +112,12 @@ class WasteLensStack(Stack):
                     "ec2:DescribeAddresses",
                     "ec2:DescribeSnapshots",
                     "ec2:DescribeInstances",
+                    "ec2:DescribeImages",
+                    "ec2:DescribeSecurityGroups",
                     "cloudwatch:GetMetricStatistics",
                     "elasticloadbalancing:DescribeLoadBalancers",
                     "elasticloadbalancing:DescribeTags",
+                    "elasticloadbalancing:DescribeTargetGroups",
                     "rds:DescribeDBInstances",
                     "rds:ListTagsForResource",
                     "pricing:GetProducts",
@@ -147,8 +150,8 @@ class WasteLensStack(Stack):
                 "SCANS_TABLE": scans_table.table_name,
             },
         )
-        findings_table.grant_write_data(store_fn)
-        scans_table.grant_write_data(store_fn)
+        findings_table.grant_read_write_data(store_fn)
+        scans_table.grant_read_write_data(store_fn)
 
         explainer_role = iam.Role(
             self,
@@ -211,12 +214,23 @@ class WasteLensStack(Stack):
                     "ec2:DescribeAddresses",
                     "ec2:DescribeSnapshots",
                     "ec2:DescribeInstances",
+                    "ec2:DescribeImages",
+                    "ec2:DescribeSecurityGroups",
                     "ec2:CreateSnapshot",
+                    "ec2:CreateVolume",
+                    "ec2:StartInstances",
                     "ec2:CreateTags",
+                    "ec2:DeleteTags",
                     "elasticloadbalancing:DescribeLoadBalancers",
                     "elasticloadbalancing:DescribeTags",
+                    "elasticloadbalancing:DescribeTargetGroups",
+                    "elasticloadbalancing:AddTags",
+                    "elasticloadbalancing:RemoveTags",
                     "rds:DescribeDBInstances",
                     "rds:ListTagsForResource",
+                    "rds:AddTagsToResource",
+                    "rds:RemoveTagsFromResource",
+                    "rds:StartDBInstance",
                 ],
                 resources=["*"],
             )
@@ -252,6 +266,32 @@ class WasteLensStack(Stack):
             },
         )
         findings_table.grant_write_data(cleanup_fn)
+
+        sweeper_fn = lambda_.Function(
+            self,
+            "SweeperFn",
+            runtime=lambda_.Runtime.PYTHON_3_12,
+            handler="src.handlers.sweeper_handler.handler",
+            code=code_asset,
+            role=cleanup_role,
+            memory_size=256,
+            timeout=Duration.seconds(60),
+            environment={
+                "DRY_RUN": dry_run,
+                "FINDINGS_TABLE": findings_table.table_name,
+                "SCANS_TABLE": scans_table.table_name,
+            },
+        )
+        findings_table.grant_read_write_data(sweeper_fn)
+        scans_table.grant_read_data(sweeper_fn)
+
+        events.Rule(
+            self,
+            "DailySweepRule",
+            schedule=events.Schedule.rate(Duration.days(1)),
+            enabled=enable_schedule,
+            targets=[targets.LambdaFunction(sweeper_fn)],
+        )
 
         # 4. Step Functions State Machine
         error_state = sfn.Fail(self, "ScanFailed", cause="Workflow execution failed")
@@ -442,6 +482,12 @@ class WasteLensStack(Stack):
         finding_id_res = findings_res.add_resource("{id}")
         finding_id_res.add_resource("approve").add_method("POST", lambda_integration, **auth_kwargs)
         finding_id_res.add_resource("ignore").add_method("POST", lambda_integration, **auth_kwargs)
+        finding_id_res.add_resource("quarantine").add_method(
+            "POST", lambda_integration, **auth_kwargs
+        )
+        finding_id_res.add_resource("restore").add_method(
+            "POST", lambda_integration, **auth_kwargs
+        )
 
         scans_res = api.root.add_resource("scans")
         scans_res.add_method("GET", lambda_integration, **auth_kwargs)

@@ -10,13 +10,17 @@ import {
   useReactTable,
 } from '@tanstack/react-table'
 import {
+  AlertTriangle,
   ArrowDownRight,
   ArrowUpDown,
   Check,
   CheckCircle2,
+  Clock,
+  Code2,
   Copy,
   Database,
   Download,
+  FastForward,
   Globe,
   HardDrive,
   Layers,
@@ -26,8 +30,11 @@ import {
   Network,
   Play,
   Plus,
+  RotateCcw,
   Search,
   Server,
+  ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Terminal,
 } from 'lucide-react'
@@ -40,20 +47,23 @@ import {
   getFindings,
   getPipeline,
   getScans,
+  quarantineFinding,
   requestAiAnalysis,
+  restoreFinding,
   runScan,
   seedDemo,
+  sweepQuarantine,
 } from '@/lib/api'
+import { notifyRestricted } from '@/lib/restricted'
 import {
   RESOURCE_TYPES,
-  RISK_RANK,
   buildCliCommand,
+  buildParkingCliCommand,
   exportFindingsCsv,
   exportFindingsJson,
   formatDetails,
   formatMoney,
 } from '@/lib/wastelens-meta'
-import { notifyRestricted } from '@/lib/restricted'
 import { useWasteLens } from '@/context/wastelens-provider'
 import type { DigestPreview, Finding } from '@/types/wastelens'
 import {
@@ -140,21 +150,70 @@ const SERVICE_BADGE: Record<
   },
 }
 
-function RiskIndicator({ level }: { level?: string }) {
-  const risk = level || 'medium'
-  const cls =
-    risk === 'high'
-      ? 'text-rose-600 dark:text-rose-400'
-      : risk === 'medium'
-        ? 'text-amber-600 dark:text-amber-400'
-        : 'text-emerald-600 dark:text-emerald-400'
-  const dot =
-    risk === 'high' ? 'bg-rose-500' : risk === 'medium' ? 'bg-amber-500' : 'bg-emerald-500'
+function canRestore(f: Finding): boolean {
+  if (f.status === 'quarantined' || f.status === 'ignored') return true
+  if (f.status === 'cleaned') {
+    if (f.type === 'ebs_unattached') return Boolean(f.snapshotId)
+    return f.type === 'ec2_idle' || f.type === 'rds_idle'
+  }
+  return false
+}
+
+function OriginBadge({ finding }: { finding: Finding }) {
+  const pf = finding.preflight
+  const tool = pf?.iacTool || 'clickops'
+  const isBlocked = pf?.driftRisk === 'blocked'
+  const hasDeps = (pf?.dependencies?.length ?? 0) > 0
+
   return (
-    <span className={`inline-flex items-center gap-1.5 text-xs font-medium capitalize ${cls}`}>
-      <span className={`size-1.5 rounded-full ${dot}`} />
-      {risk}
-    </span>
+    <div className='flex items-center gap-1.5'>
+      <span
+        className={`inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-medium uppercase ${
+          pf?.iacManaged
+            ? 'bg-violet-500/10 text-violet-600 dark:text-violet-400'
+            : 'bg-muted text-muted-foreground'
+        }`}
+      >
+        {tool}
+      </span>
+      {isBlocked ? (
+        <span
+          title={pf?.dependencies?.[0]?.message || 'Blocked by dependency'}
+          className='inline-flex items-center text-rose-500'
+        >
+          <ShieldAlert className='size-3.5' />
+        </span>
+      ) : hasDeps ? (
+        <span
+          title={pf?.dependencies?.[0]?.message || 'Has soft reference'}
+          className='inline-flex items-center text-amber-500'
+        >
+          <AlertTriangle className='size-3' />
+        </span>
+      ) : null}
+    </div>
+  )
+}
+
+function ConfidenceCell({ finding }: { finding: Finding }) {
+  const score = finding.preflight?.confidenceScore ?? 70
+  const color =
+    score >= 75
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : score >= 45
+        ? 'text-amber-600 dark:text-amber-400'
+        : 'text-rose-600 dark:text-rose-400'
+  const bar =
+    score >= 75 ? 'bg-emerald-500' : score >= 45 ? 'bg-amber-500' : 'bg-rose-500'
+  return (
+    <div className='flex items-center gap-2'>
+      <span className={`w-8 font-mono text-xs font-semibold tabular-nums ${color}`}>
+        {score}%
+      </span>
+      <div className='h-1.5 w-10 overflow-hidden rounded-full bg-muted'>
+        <div className={`h-full rounded-full ${bar}`} style={{ width: `${score}%` }} />
+      </div>
+    </div>
   )
 }
 
@@ -167,10 +226,25 @@ function StatusPill({ status }: { status: string }) {
       </span>
     )
   }
+  if (base === 'quarantined') {
+    return (
+      <span className='inline-flex items-center gap-1 rounded-md bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-600 dark:text-amber-400'>
+        <Clock className='size-2.5' />
+        Quarantined
+      </span>
+    )
+  }
   if (base === 'cleaned') {
     return (
       <span className='inline-flex items-center rounded-md bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400'>
         Remediated
+      </span>
+    )
+  }
+  if (base === 'restored') {
+    return (
+      <span className='inline-flex items-center rounded-md bg-indigo-500/10 px-2 py-0.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400'>
+        Restored
       </span>
     )
   }
@@ -192,10 +266,12 @@ export function FindingsPage() {
   const [selectedIds, setSelectedIds] = useState<string[]>([])
 
   const [selected, setSelected] = useState<Finding | null>(null)
+  const [parkingPresetId, setParkingPresetId] = useState('business_9_to_6')
   const [confirmState, setConfirmState] = useState<{
     findings: Finding[]
-    action: 'approve' | 'ignore'
+    action: 'approve' | 'ignore' | 'quarantine' | 'restore'
   } | null>(null)
+  const [typedConfirm, setTypedConfirm] = useState('')
   const [digest, setDigest] = useState<DigestPreview | null>(null)
   const [showDigest, setShowDigest] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -242,7 +318,7 @@ export function FindingsPage() {
       await runScan(config, token)
       await refresh()
       setSelectedIds([])
-      toast.success('Scan completed across 6 AWS detectors')
+      toast.success('Scan completed across 6 AWS detectors (lifecycle preserved)')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Scan failed')
     } finally {
@@ -261,6 +337,22 @@ export function FindingsPage() {
       toast.success('Injected simulated AWS waste across 6 services')
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Seeding failed')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function handleSweepQuarantine() {
+    if (!config) return
+    setBusy(true)
+    try {
+      const res = await sweepQuarantine(config, dryRun, 8)
+      await refresh()
+      toast.info(
+        `Fast-forwarded +8 days (${dryRun ? 'dry-run' : 'live'}): swept ${res.expiredCount} expired quarantined resource(s)`
+      )
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Sweep failed')
     } finally {
       setBusy(false)
     }
@@ -295,33 +387,60 @@ export function FindingsPage() {
     if (!config || !confirmState) return
     const { findings: targetFindings, action } = confirmState
     setConfirmState(null)
+    setTypedConfirm('')
     setBusy(true)
     try {
       if (targetFindings.length === 1) {
         const finding = targetFindings[0]
-        const res = await actOnFinding(config, token, finding.findingId, action, dryRun)
-        await refresh()
-        setSelected(null)
-        setSelectedIds((prev) => prev.filter((id) => id !== finding.findingId))
-        if (action === 'approve' && res.cleanup?.action === 'dry_run') {
-          toast.info(
-            `Dry-run for ${finding.resourceId}: ${(res.cleanup.wouldDo || []).join(' → ')}`
-          )
-        } else if (action === 'approve' && res.cleanup?.action === 'cleaned') {
-          const snap = res.cleanup.snapshotId ? ` · snapshot ${res.cleanup.snapshotId}` : ''
-          toast.success(`Remediated ${finding.resourceId}${snap}`)
+        if (action === 'quarantine') {
+          const res = await quarantineFinding(config, token, finding.findingId)
+          await refresh()
+          setSelected(null)
+          const note = res.result?.note ? ` (${res.result.note})` : ''
+          toast.warning(`Quarantined ${finding.resourceId} for 7 days${note}`)
+        } else if (action === 'restore') {
+          const res = await restoreFinding(config, token, finding.findingId)
+          await refresh()
+          setSelected(null)
+          if (res.result?.action === 'irreversible') {
+            toast.error(res.result.reason || 'Action is irreversible in AWS')
+          } else if (res.result?.restoredVolumeId) {
+            toast.success(
+              `Restored ${finding.resourceId} → new volume ${res.result.restoredVolumeId}`
+            )
+          } else {
+            toast.success(`Restored ${finding.resourceId} back to Open`)
+          }
         } else {
-          toast.info(`Ignored ${finding.resourceId}`)
+          const res = await actOnFinding(config, token, finding.findingId, action, dryRun)
+          await refresh()
+          setSelected(null)
+          setSelectedIds((prev) => prev.filter((id) => id !== finding.findingId))
+          if (action === 'approve' && res.cleanup?.action === 'blocked') {
+            toast.warning(res.cleanup.reason || 'Remediation blocked by pre-flight guardrail')
+          } else if (action === 'approve' && res.cleanup?.action === 'dry_run') {
+            toast.info(
+              `Dry-run for ${finding.resourceId}: ${(res.cleanup.wouldDo || []).join(' → ')}`
+            )
+          } else if (action === 'approve' && res.cleanup?.action === 'cleaned') {
+            const snap = res.cleanup.snapshotId ? ` · snapshot ${res.cleanup.snapshotId}` : ''
+            toast.success(`Remediated ${finding.resourceId}${snap}`)
+          } else {
+            toast.info(`Ignored ${finding.resourceId}`)
+          }
         }
       } else {
         const ids = targetFindings.map((f) => f.findingId)
-        const res = await bulkActOnFindings(config, token, ids, action, dryRun)
+        const bulkOp = action === 'restore' ? 'ignore' : action
+        const res = await bulkActOnFindings(config, token, ids, bulkOp, dryRun)
         await refresh()
         setSelectedIds([])
-        if (action === 'approve' && dryRun) {
+        if (action === 'quarantine') {
+          toast.warning(`Quarantined ${res.processed} findings for 7 days`)
+        } else if (action === 'approve' && dryRun) {
           toast.info(`Dry-run preview completed for ${res.processed} findings`)
         } else if (action === 'approve') {
-          toast.success(`Remediated ${res.processed} findings`)
+          toast.success(`Processed live remediation for ${res.processed} findings`)
         } else {
           toast.info(`Ignored ${res.processed} findings`)
         }
@@ -335,11 +454,12 @@ export function FindingsPage() {
 
   const summary = useMemo(() => {
     const open = findings.filter((f) => f.status === 'open')
-    const cleaned = findings.filter((f) => f.status === 'cleaned')
+    const quarantined = findings.filter((f) => f.status === 'quarantined')
+    const cleaned = findings.filter((f) => f.status === 'cleaned' || f.status === 'restored')
     const ignored = findings.filter((f) => f.status === 'ignored')
     const sum = (list: Finding[]) => list.reduce((s, f) => s + Number(f.monthlyCost || 0), 0)
     const openCost = sum(open)
-    const maxItemCost = Math.max(...open.map((f) => Number(f.monthlyCost || 0)), 1)
+    const maxItemCost = Math.max(...findings.map((f) => Number(f.monthlyCost || 0)), 1)
     const byType = Object.entries(RESOURCE_TYPES)
       .map(([key, meta]) => {
         const items = open.filter((f) => f.type === key)
@@ -357,15 +477,16 @@ export function FindingsPage() {
 
     return {
       openCount: open.length,
+      quarantinedCount: quarantined.length,
       cleanedCount: cleaned.length,
       ignoredCount: ignored.length,
       totalCount: findings.length,
       openCost,
-      cleanedCost: sum(cleaned),
+      cleanedCost: sum(findings.filter((f) => f.status === 'cleaned')),
       maxItemCost,
-      highCount: open.filter((f) => f.riskLevel === 'high').length,
-      medCount: open.filter((f) => f.riskLevel === 'medium').length,
-      lowCount: open.filter((f) => f.riskLevel === 'low').length,
+      blockedCount: open.filter(
+        (f) => f.preflight?.driftRisk === 'blocked' || f.preflight?.iacManaged
+      ).length,
       byType,
       sparkData,
       deltaPct,
@@ -376,9 +497,13 @@ export function FindingsPage() {
     const q = search.trim().toLowerCase()
     return findings.filter((f) => {
       if (typeFilter !== 'all' && f.type !== typeFilter) return false
-      if (statusFilter !== 'all' && !f.status.startsWith(statusFilter)) return false
+      if (statusFilter === 'cleaned') {
+        if (f.status !== 'cleaned' && f.status !== 'restored') return false
+      } else if (statusFilter !== 'all' && !f.status.startsWith(statusFilter)) {
+        return false
+      }
       if (q) {
-        const hay = `${f.resourceId} ${f.region} ${formatDetails(f.details)}`.toLowerCase()
+        const hay = `${f.resourceId} ${f.region} ${f.preflight?.owner || ''} ${f.preflight?.iacTool || ''} ${formatDetails(f.details)}`.toLowerCase()
         if (!hay.includes(q)) return false
       }
       return true
@@ -443,6 +568,7 @@ export function FindingsPage() {
           const svc = SERVICE_BADGE[f.type] || SERVICE_BADGE.ebs_unattached
           const Icon = svc.icon
           const details = formatDetails(f.details)
+          const env = f.preflight?.environment
           return (
             <div className='flex items-center gap-3 py-0.5'>
               <div
@@ -451,10 +577,15 @@ export function FindingsPage() {
                 <Icon className='size-3.5' />
               </div>
               <div className='min-w-0'>
-                <div className='flex items-center gap-2'>
+                <div className='flex items-center gap-1.5'>
                   <span className='truncate font-mono text-xs font-medium text-foreground'>
                     {f.resourceId}
                   </span>
+                  {env === 'prod' && (
+                    <span className='rounded bg-rose-500/15 px-1 py-0.2 font-mono text-[9px] font-semibold uppercase text-rose-600 dark:text-rose-400'>
+                      PROD
+                    </span>
+                  )}
                   <span className='text-[11px] text-muted-foreground'>{f.region}</span>
                 </div>
                 {details && (
@@ -466,19 +597,13 @@ export function FindingsPage() {
         },
       },
       {
-        accessorKey: 'type',
-        header: 'Service',
-        cell: ({ row }) => {
-          const svc = SERVICE_BADGE[row.original.type]
-          return (
-            <span className='font-mono text-xs text-muted-foreground'>
-              {svc?.code || row.original.type}
-            </span>
-          )
-        },
+        id: 'origin',
+        header: 'Origin',
+        cell: ({ row }) => <OriginBadge finding={row.original} />,
       },
       {
-        accessorKey: 'riskLevel',
+        id: 'confidence',
+        accessorFn: (row) => row.preflight?.confidenceScore ?? 70,
         header: ({ column }) => (
           <Button
             variant='ghost'
@@ -486,14 +611,11 @@ export function FindingsPage() {
             className='-ms-3 h-7 text-xs font-medium text-muted-foreground'
             onClick={() => column.toggleSorting(column.getIsSorted() === 'asc')}
           >
-            Risk
+            Confidence
             <ArrowUpDown className='ms-1 size-3' />
           </Button>
         ),
-        sortingFn: (a, b) =>
-          (RISK_RANK[a.original.riskLevel || 'medium'] || 0) -
-          (RISK_RANK[b.original.riskLevel || 'medium'] || 0),
-        cell: ({ row }) => <RiskIndicator level={row.original.riskLevel} />,
+        cell: ({ row }) => <ConfidenceCell finding={row.original} />,
       },
       {
         accessorKey: 'monthlyCost',
@@ -538,20 +660,43 @@ export function FindingsPage() {
         header: () => <span className='sr-only'>Actions</span>,
         cell: ({ row }) => {
           const f = row.original
-          if (f.status !== 'open') return null
-          return (
-            <div className='text-end' onClick={(e) => e.stopPropagation()}>
-              <Button
-                variant='ghost'
-                size='sm'
-                className='h-7 border border-border/60 px-2.5 text-xs font-medium hover:bg-accent'
-                disabled={busy}
-                onClick={() => setConfirmState({ findings: [f], action: 'approve' })}
-              >
-                {dryRun ? 'Preview' : 'Remediate'}
-              </Button>
-            </div>
-          )
+          if (f.status === 'open') {
+            const blocked = !dryRun && (f.preflight?.driftRisk === 'blocked' || f.preflight?.iacManaged)
+            return (
+              <div className='text-end' onClick={(e) => e.stopPropagation()}>
+                <Button
+                  variant='ghost'
+                  size='sm'
+                  className='h-7 border border-border/60 px-2.5 text-xs font-medium hover:bg-accent'
+                  disabled={busy}
+                  onClick={() =>
+                    blocked
+                      ? setSelected(f)
+                      : setConfirmState({ findings: [f], action: 'approve' })
+                  }
+                >
+                  {dryRun ? 'Preview' : blocked ? 'Inspect' : 'Remediate'}
+                </Button>
+              </div>
+            )
+          }
+          if (canRestore(f)) {
+            return (
+              <div className='text-end' onClick={(e) => e.stopPropagation()}>
+                <Button
+                  variant='ghost'
+                  size='sm'
+                  className='h-7 border border-border/60 px-2.5 text-xs font-medium hover:bg-accent'
+                  disabled={busy}
+                  onClick={() => setConfirmState({ findings: [f], action: 'restore' })}
+                >
+                  <RotateCcw className='me-1 size-3' />
+                  {f.status === 'ignored' ? 'Un-ignore' : 'Restore'}
+                </Button>
+              </div>
+            )
+          }
+          return null
         },
       },
     ],
@@ -569,6 +714,25 @@ export function FindingsPage() {
     getPaginationRowModel: getPaginationRowModel(),
     initialState: { pagination: { pageSize: 12 } },
   })
+
+  // Confirm modal helpers
+  const confirmTarget = confirmState?.findings.length === 1 ? confirmState.findings[0] : null
+  const isProdLiveConfirm =
+    confirmState?.action === 'approve' &&
+    !dryRun &&
+    confirmState.findings.some((f) => f.preflight?.environment === 'prod')
+  const prodConfirmTargetId =
+    confirmState?.findings.find((f) => f.preflight?.environment === 'prod')?.resourceId || ''
+  const isIrreversibleLive =
+    confirmState?.action === 'approve' &&
+    !dryRun &&
+    confirmState.findings.some((f) => f.preflight?.reversible === false)
+  const confirmDisabled = isProdLiveConfirm && typedConfirm.trim() !== prodConfirmTargetId
+
+  const activeParkingOption = useMemo(() => {
+    const opts = selected?.preflight?.parkingEstimate?.options || []
+    return opts.find((o) => o.id === parkingPresetId) || opts[0] || null
+  }, [selected, parkingPresetId])
 
   return (
     <>
@@ -619,9 +783,8 @@ export function FindingsPage() {
       </Header>
 
       <Main className='flex flex-1 flex-col gap-5 py-5'>
-        {/* Top Bento Strip: Savings Overview + Compact Pipeline/Health */}
+        {/* Top Bento Strip */}
         <div className='grid gap-4 lg:grid-cols-12'>
-          {/* Left 8 cols: Primary Spend & Category Breakdown */}
           <div className='flex flex-col justify-between rounded-xl border border-border/70 bg-card p-5 lg:col-span-8'>
             <div className='flex flex-wrap items-start justify-between gap-4'>
               <div>
@@ -644,7 +807,6 @@ export function FindingsPage() {
                 </div>
               </div>
 
-              {/* Inline Sparkline */}
               {summary.sparkData.length > 1 && (
                 <div className='h-14 w-44'>
                   <ResponsiveContainer width='100%' height='100%'>
@@ -676,7 +838,6 @@ export function FindingsPage() {
               )}
             </div>
 
-            {/* Segmented Proportional Bar + Interactive Filter Legend */}
             <div className='mt-5 space-y-3'>
               <div className='flex h-2 w-full overflow-hidden rounded-full bg-muted'>
                 {summary.byType
@@ -731,49 +892,44 @@ export function FindingsPage() {
             </div>
           </div>
 
-          {/* Right 4 cols: Compact Health & Pipeline Stepper */}
           <div className='flex flex-col justify-between rounded-xl border border-border/70 bg-card p-5 lg:col-span-4'>
-            <div className='grid grid-cols-2 gap-4 border-b border-border/60 pb-3.5'>
+            <div className='grid grid-cols-3 gap-3 border-b border-border/60 pb-3.5'>
               <div>
-                <div className='text-[11px] font-medium text-muted-foreground'>Open Findings</div>
-                <div className='mt-0.5 flex items-baseline gap-2'>
-                  <span className='text-xl font-semibold tabular-nums'>{summary.openCount}</span>
-                  <span className='text-[11px] text-rose-600 dark:text-rose-400'>
-                    {summary.highCount} high
-                  </span>
+                <div className='text-[11px] font-medium text-muted-foreground'>Open</div>
+                <div className='mt-0.5 font-mono text-lg font-semibold tabular-nums'>
+                  {summary.openCount}
+                </div>
+              </div>
+              <div>
+                <div className='text-[11px] font-medium text-muted-foreground'>IaC / Guarded</div>
+                <div className='mt-0.5 font-mono text-lg font-semibold text-amber-600 tabular-nums dark:text-amber-400'>
+                  {summary.blockedCount}
                 </div>
               </div>
               <div>
                 <div className='text-[11px] font-medium text-muted-foreground'>Reclaimed</div>
-                <div className='mt-0.5 flex items-baseline gap-1.5'>
-                  <span className='text-xl font-semibold text-emerald-600 tabular-nums dark:text-emerald-400'>
-                    {formatMoney(summary.cleanedCost)}
-                  </span>
-                  <span className='text-[11px] text-muted-foreground'>/mo</span>
+                <div className='mt-0.5 font-mono text-lg font-semibold text-emerald-600 tabular-nums dark:text-emerald-400'>
+                  {formatMoney(summary.cleanedCost)}
                 </div>
               </div>
             </div>
 
-            {/* Compact Step Functions Pipeline */}
             <div className='pt-3.5'>
               <div className='mb-2 flex items-center justify-between text-[11px] font-medium text-muted-foreground'>
                 <span>Scan Pipeline</span>
-                <span className='font-mono'>{scanning ? 'running…' : '6 detectors'}</span>
+                <span className='font-mono'>{scanning ? 'running…' : 'pre-flight active'}</span>
               </div>
               <div className='space-y-1.5'>
                 {(pipelineSteps.length > 0
                   ? pipelineSteps
                   : [
                       { id: 'd', label: 'Detectors (6)', status: 'completed', durationMs: 0 },
-                      { id: 's', label: 'Pricing & DynamoDB', status: 'completed', durationMs: 0 },
+                      { id: 's', label: 'Pricing & Lifecycle', status: 'completed', durationMs: 0 },
                       { id: 'b', label: 'Amazon Bedrock AI', status: 'restricted', durationMs: 0 },
                       { id: 'n', label: 'SNS Digest', status: 'completed', durationMs: 0 },
                     ]
                 ).map((step) => (
-                  <div
-                    key={step.id}
-                    className='flex items-center justify-between text-xs'
-                  >
+                  <div key={step.id} className='flex items-center justify-between text-xs'>
                     <div className='flex items-center gap-2'>
                       {scanning ? (
                         <Loader2 className='size-3 animate-spin text-muted-foreground' />
@@ -808,12 +964,11 @@ export function FindingsPage() {
 
         {/* High-Density Findings Table Surface */}
         <div className='overflow-hidden rounded-xl border border-border/70 bg-card'>
-          {/* Integrated Toolbar */}
           <div className='flex flex-wrap items-center justify-between gap-3 border-b border-border/60 px-4 py-3'>
-            {/* Segmented Status Tabs */}
-            <div className='inline-flex items-center rounded-lg bg-muted/70 p-0.5 text-xs'>
+            <div className='inline-flex flex-wrap items-center rounded-lg bg-muted/70 p-0.5 text-xs'>
               {[
                 { id: 'open', label: 'Open', count: summary.openCount },
+                { id: 'quarantined', label: 'Quarantined', count: summary.quarantinedCount },
                 { id: 'cleaned', label: 'Remediated', count: summary.cleanedCount },
                 { id: 'ignored', label: 'Ignored', count: summary.ignoredCount },
                 { id: 'all', label: 'All', count: summary.totalCount },
@@ -834,19 +989,31 @@ export function FindingsPage() {
               ))}
             </div>
 
-            {/* Search, Type Filter & Export */}
             <div className='flex flex-wrap items-center gap-2'>
+              {isDemo && summary.quarantinedCount > 0 && (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  className='h-8 border-amber-500/40 px-2.5 text-xs text-amber-600 dark:text-amber-400'
+                  disabled={busy}
+                  onClick={handleSweepQuarantine}
+                  title='Simulate 7-day grace period expiry via SweeperFn'
+                >
+                  <FastForward className='me-1 size-3' />
+                  Fast-forward 7d Sweep
+                </Button>
+              )}
               <div className='relative'>
                 <Search className='pointer-events-none absolute top-2 start-2.5 size-3.5 text-muted-foreground' />
                 <Input
-                  placeholder='Filter resources…'
+                  placeholder='Filter ID, owner, IaC…'
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
-                  className='h-8 w-[190px] ps-8 text-xs'
+                  className='h-8 w-[180px] ps-8 text-xs'
                 />
               </div>
               <Select value={typeFilter} onValueChange={setTypeFilter}>
-                <SelectTrigger className='h-8 w-[155px] text-xs'>
+                <SelectTrigger className='h-8 w-[145px] text-xs'>
                   <SelectValue placeholder='All services' />
                 </SelectTrigger>
                 <SelectContent>
@@ -881,7 +1048,6 @@ export function FindingsPage() {
             </div>
           </div>
 
-          {/* Bulk Selection Bar */}
           {selectedFindings.length > 0 && (
             <div className='flex flex-wrap items-center justify-between gap-2 border-b border-border/60 bg-muted/40 px-4 py-2 text-xs'>
               <span className='font-medium'>
@@ -894,6 +1060,18 @@ export function FindingsPage() {
                 </span>
               </span>
               <div className='flex items-center gap-2'>
+                <Button
+                  size='sm'
+                  variant='outline'
+                  className='h-7 text-xs'
+                  disabled={busy}
+                  onClick={() =>
+                    setConfirmState({ findings: selectedFindings, action: 'quarantine' })
+                  }
+                >
+                  <Clock className='me-1 size-3' />
+                  Quarantine (7d)
+                </Button>
                 <Button
                   size='sm'
                   className='h-7 text-xs'
@@ -928,7 +1106,6 @@ export function FindingsPage() {
             </div>
           )}
 
-          {/* Data Table */}
           <Table>
             <TableHeader>
               {table.getHeaderGroups().map((hg) => (
@@ -983,7 +1160,6 @@ export function FindingsPage() {
             </TableBody>
           </Table>
 
-          {/* Footer / Pagination */}
           <div className='flex items-center justify-between border-t border-border/60 px-4 py-2.5 text-xs text-muted-foreground'>
             <span>
               Showing {table.getRowModel().rows.length} of {filteredData.length} resources
@@ -1019,7 +1195,7 @@ export function FindingsPage() {
 
       {/* Resource Detail Sheet */}
       <Sheet open={Boolean(selected)} onOpenChange={(open) => !open && setSelected(null)}>
-        <SheetContent className='flex flex-col gap-0 p-0 sm:max-w-md'>
+        <SheetContent className='flex flex-col gap-0 p-0 sm:max-w-lg'>
           {selected && (
             <>
               <SheetHeader className='border-b border-border/60 px-5 py-4'>
@@ -1027,6 +1203,7 @@ export function FindingsPage() {
                   <Badge variant='outline' className='font-mono text-[10px]'>
                     {SERVICE_BADGE[selected.type]?.code || selected.type}
                   </Badge>
+                  <OriginBadge finding={selected} />
                   <StatusPill status={selected.status} />
                 </div>
                 <div className='mt-1.5 flex items-center justify-between gap-2'>
@@ -1043,55 +1220,237 @@ export function FindingsPage() {
                       setTimeout(() => setCopiedId(false), 1500)
                     }}
                   >
-                    {copiedId ? <Check className='size-3.5 text-emerald-500' /> : <Copy className='size-3.5' />}
+                    {copiedId ? (
+                      <Check className='size-3.5 text-emerald-500' />
+                    ) : (
+                      <Copy className='size-3.5' />
+                    )}
                   </Button>
                 </div>
                 <SheetDescription className='text-xs'>
-                  {RESOURCE_TYPES[selected.type]?.group || selected.type} · {selected.region}
+                  {RESOURCE_TYPES[selected.type]?.group || selected.type} · {selected.region} ·
+                  Owner: {selected.preflight?.owner || 'unassigned'} · Env:{' '}
+                  {selected.preflight?.environment || 'untagged'}
                 </SheetDescription>
               </SheetHeader>
 
-              <div className='flex-1 space-y-5 overflow-y-auto px-5 py-4'>
-                {/* Cost Summary Strip */}
+              <div className='flex-1 space-y-4 overflow-y-auto px-5 py-4'>
+                {/* Cost + Confidence + Reversibility Strip */}
                 <div className='grid grid-cols-3 gap-2 rounded-lg border border-border/60 bg-muted/30 p-3'>
                   <div>
-                    <div className='text-[11px] text-muted-foreground'>Monthly</div>
+                    <div className='text-[11px] text-muted-foreground'>Monthly / Year</div>
                     <div className='font-mono text-sm font-semibold tabular-nums'>
                       {formatMoney(selected.monthlyCost)}
                     </div>
-                  </div>
-                  <div>
-                    <div className='text-[11px] text-muted-foreground'>Annualized</div>
-                    <div className='font-mono text-sm font-semibold tabular-nums'>
-                      {formatMoney(selected.monthlyCost * 12)}
+                    <div className='font-mono text-[10px] text-muted-foreground'>
+                      {formatMoney(selected.monthlyCost * 12)}/yr
                     </div>
                   </div>
                   <div>
-                    <div className='text-[11px] text-muted-foreground'>Risk</div>
-                    <div className='mt-0.5'>
-                      <RiskIndicator level={selected.riskLevel} />
+                    <div className='text-[11px] text-muted-foreground'>Confidence</div>
+                    <div className='mt-1'>
+                      <ConfidenceCell finding={selected} />
+                    </div>
+                  </div>
+                  <div>
+                    <div className='text-[11px] text-muted-foreground'>Rollback</div>
+                    <div className='mt-1 text-xs font-medium'>
+                      {selected.preflight?.reversible ? (
+                        <span className='text-emerald-600 dark:text-emerald-400'>Reversible</span>
+                      ) : (
+                        <span className='text-amber-600 dark:text-amber-400'>Irreversible</span>
+                      )}
                     </div>
                   </div>
                 </div>
 
-                {/* Metadata Grid */}
-                <div>
-                  <h4 className='mb-2 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground'>
-                    Resource Attributes
-                  </h4>
-                  <div className='grid grid-cols-2 gap-2.5 rounded-lg border border-border/60 p-3 text-xs'>
-                    {Object.entries(selected.details || {}).map(([k, v]) => (
-                      <div key={k} className='min-w-0'>
-                        <div className='text-[11px] text-muted-foreground'>{k}</div>
-                        <div className='truncate font-mono font-medium'>{String(v) || '—'}</div>
+                {/* Quarantine / Snapshot Banner */}
+                {(selected.quarantineUntil || selected.snapshotId || selected.restoredVolumeId) && (
+                  <div className='space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 text-xs'>
+                    {selected.quarantineUntil && (
+                      <div>
+                        <span className='font-medium'>Quarantine expires:</span>{' '}
+                        <span className='font-mono'>
+                          {new Date(selected.quarantineUntil).toLocaleString()}
+                        </span>
                       </div>
-                    ))}
+                    )}
+                    {selected.snapshotId && (
+                      <div>
+                        <span className='font-medium'>Safety Snapshot:</span>{' '}
+                        <span className='font-mono'>{selected.snapshotId}</span>
+                      </div>
+                    )}
+                    {selected.restoredVolumeId && (
+                      <div className='text-emerald-600 dark:text-emerald-400'>
+                        <span className='font-medium'>Restored Volume:</span>{' '}
+                        <span className='font-mono'>{selected.restoredVolumeId}</span>
+                      </div>
+                    )}
                   </div>
-                </div>
+                )}
+
+                {/* Blast-Radius & Pre-Flight Check */}
+                {selected.preflight && (
+                  <div className='rounded-lg border border-border/60 p-3.5'>
+                    <div className='mb-2 flex items-center justify-between'>
+                      <h4 className='flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground'>
+                        <ShieldCheck className='size-3.5' />
+                        Pre-Flight &amp; Blast Radius
+                      </h4>
+                      <span className='font-mono text-[11px] text-muted-foreground'>
+                        {selected.preflight.dependencies.length} dep(s)
+                      </span>
+                    </div>
+
+                    {selected.preflight.dependencies.length > 0 ? (
+                      <div className='mb-3 space-y-1.5'>
+                        {selected.preflight.dependencies.map((d, i) => (
+                          <div
+                            key={i}
+                            className={`flex items-start gap-2 rounded-md p-2 text-xs ${
+                              d.severity === 'blocker'
+                                ? 'bg-rose-500/10 text-rose-600 dark:text-rose-400'
+                                : 'bg-amber-500/10 text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {d.severity === 'blocker' ? (
+                              <ShieldAlert className='mt-0.5 size-3.5 shrink-0' />
+                            ) : (
+                              <AlertTriangle className='mt-0.5 size-3.5 shrink-0' />
+                            )}
+                            <div>
+                              <span className='font-semibold uppercase'>{d.severity}: </span>
+                              {d.message}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className='mb-3 flex items-center gap-1.5 text-xs text-emerald-600 dark:text-emerald-400'>
+                        <CheckCircle2 className='size-3.5' />
+                        No blocking AMI, Target Group, or Security Group references detected.
+                      </div>
+                    )}
+
+                    <div className='flex flex-wrap gap-1.5'>
+                      {selected.preflight.confidenceSignals.map((sig, i) => (
+                        <span
+                          key={i}
+                          title={sig.detail}
+                          className='inline-flex items-center gap-1 rounded bg-muted px-2 py-0.5 text-[11px]'
+                        >
+                          <span className='text-muted-foreground'>{sig.label}</span>
+                          <span
+                            className={`font-mono font-semibold ${
+                              sig.impact >= 0
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {sig.impact > 0 ? `+${sig.impact}` : sig.impact}
+                          </span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* IaC Drift Guard */}
+                {selected.preflight?.iacManaged && (
+                  <div className='rounded-lg border border-violet-500/30 bg-violet-500/5 p-3.5'>
+                    <div className='mb-1.5 flex items-center justify-between'>
+                      <h4 className='flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-violet-600 dark:text-violet-400'>
+                        <Code2 className='size-3.5' />
+                        IaC Drift Guard ({selected.preflight.iacTool.toUpperCase()})
+                      </h4>
+                      <Button
+                        variant='ghost'
+                        size='sm'
+                        className='h-6 px-2 text-[11px]'
+                        onClick={() => {
+                          navigator.clipboard.writeText(selected.preflight?.iacSnippet || '')
+                          toast.success('Copied IaC removal snippet')
+                        }}
+                      >
+                        <Copy className='me-1 size-3' />
+                        Copy
+                      </Button>
+                    </div>
+                    <p className='mb-2 text-xs text-muted-foreground'>
+                      Managed by{' '}
+                      <span className='font-mono text-foreground'>
+                        {selected.preflight.iacStack}
+                      </span>
+                      . Live API deletion is refused to prevent infrastructure drift—remove in code:
+                    </p>
+                    <pre className='overflow-x-auto rounded-md bg-zinc-950 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-200'>
+                      {selected.preflight.iacSnippet}
+                    </pre>
+                  </div>
+                )}
+
+                {/* Off-Hours Parking Simulator (EC2 & RDS) */}
+                {selected.preflight?.parkingEstimate && activeParkingOption && (
+                  <div className='rounded-lg border border-border/60 p-3.5'>
+                    <div className='mb-2 flex items-center justify-between'>
+                      <h4 className='flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground'>
+                        <Clock className='size-3.5' />
+                        Off-Hours Parking Simulator
+                      </h4>
+                      <span className='font-mono text-xs font-semibold text-emerald-600 dark:text-emerald-400'>
+                        Save {formatMoney(activeParkingOption.monthlySavings)}/mo (
+                        {activeParkingOption.savingsPct}%)
+                      </span>
+                    </div>
+                    <div className='mb-2.5 grid grid-cols-3 gap-1.5'>
+                      {selected.preflight.parkingEstimate.options.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type='button'
+                          onClick={() => setParkingPresetId(opt.id)}
+                          className={`rounded-md border px-2 py-1.5 text-left text-[11px] transition-colors ${
+                            activeParkingOption.id === opt.id
+                              ? 'border-primary bg-primary/10 font-medium text-foreground'
+                              : 'border-border/60 text-muted-foreground hover:text-foreground'
+                          }`}
+                        >
+                          <div className='font-mono font-semibold'>{opt.savingsPct}% off</div>
+                          <div className='truncate text-[10px] opacity-80'>
+                            {opt.label.split('(')[0].trim()}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                    <div className='mb-2 flex items-center justify-between text-[11px] text-muted-foreground'>
+                      <span>
+                        {activeParkingOption.label} · {formatMoney(activeParkingOption.annualSavings)}
+                        /yr saved without deleting
+                      </span>
+                      <Button
+                        variant='ghost'
+                        size='sm'
+                        className='h-6 px-2 text-[11px]'
+                        onClick={() => {
+                          navigator.clipboard.writeText(
+                            buildParkingCliCommand(selected, activeParkingOption)
+                          )
+                          toast.success('Copied EventBridge Scheduler CLI command')
+                        }}
+                      >
+                        <Copy className='me-1 size-3' />
+                        Copy CLI
+                      </Button>
+                    </div>
+                    <pre className='max-h-28 overflow-auto rounded-md bg-zinc-950 p-2.5 font-mono text-[10px] leading-relaxed text-zinc-200'>
+                      {buildParkingCliCommand(selected, activeParkingOption)}
+                    </pre>
+                  </div>
+                )}
 
                 {/* AWS CLI Command */}
                 <div>
-                  <div className='mb-2 flex items-center justify-between'>
+                  <div className='mb-1.5 flex items-center justify-between'>
                     <h4 className='flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground'>
                       <Terminal className='size-3.5' />
                       AWS CLI Remediation
@@ -1109,14 +1468,14 @@ export function FindingsPage() {
                       Copy
                     </Button>
                   </div>
-                  <pre className='overflow-x-auto rounded-lg bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-200'>
+                  <pre className='overflow-x-auto rounded-lg bg-zinc-950 p-2.5 font-mono text-[11px] leading-relaxed text-zinc-200'>
                     {buildCliCommand(selected)}
                   </pre>
                 </div>
 
                 {/* Bedrock AI Advisor Gate */}
                 <div>
-                  <div className='mb-2 flex items-center justify-between'>
+                  <div className='mb-1.5 flex items-center justify-between'>
                     <h4 className='flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground'>
                       <Sparkles className='size-3.5' />
                       Bedrock AI Advisor
@@ -1133,16 +1492,16 @@ export function FindingsPage() {
                       {selected.explanation}
                     </p>
                   ) : (
-                    <div className='rounded-lg border border-dashed border-border bg-muted/20 p-3.5 text-xs text-muted-foreground'>
+                    <div className='rounded-lg border border-dashed border-border bg-muted/20 p-3 text-xs text-muted-foreground'>
                       <p className='leading-relaxed'>
-                        User does not have full Amazon Bedrock access in local demo mode. Deploy
-                        to AWS with <code className='font-mono text-[11px]'>cdk deploy</code> to
-                        enable live AI analysis.
+                        Amazon Bedrock AI analysis is disabled in the local demo. Deploy to AWS
+                        with <code className='font-mono text-[11px]'>cdk deploy</code> for live AI
+                        explanations.
                       </p>
                       <Button
                         variant='outline'
                         size='sm'
-                        className='mt-3 h-7 text-xs'
+                        className='mt-2.5 h-7 text-xs'
                         onClick={() => handleRequestAi(selected)}
                       >
                         <Lock className='me-1.5 size-3' />
@@ -1153,24 +1512,58 @@ export function FindingsPage() {
                 </div>
               </div>
 
-              {selected.status === 'open' && (
-                <SheetFooter className='flex-row justify-end gap-2 border-t border-border/60 px-5 py-3.5'>
+              {/* Action Footer */}
+              <SheetFooter className='flex-row justify-end gap-2 border-t border-border/60 px-5 py-3.5'>
+                {selected.status === 'open' && (
+                  <>
+                    <Button
+                      variant='ghost'
+                      size='sm'
+                      onClick={() => setConfirmState({ findings: [selected], action: 'ignore' })}
+                    >
+                      Ignore
+                    </Button>
+                    <Button
+                      variant='outline'
+                      size='sm'
+                      onClick={() =>
+                        setConfirmState({ findings: [selected], action: 'quarantine' })
+                      }
+                    >
+                      <Clock className='me-1.5 size-3.5' />
+                      Quarantine (7d)
+                    </Button>
+                    <Button
+                      size='sm'
+                      variant={dryRun ? 'default' : 'destructive'}
+                      disabled={
+                        !dryRun &&
+                        (selected.preflight?.driftRisk === 'blocked' ||
+                          selected.preflight?.iacManaged)
+                      }
+                      onClick={() => setConfirmState({ findings: [selected], action: 'approve' })}
+                    >
+                      {dryRun
+                        ? 'Preview'
+                        : selected.preflight?.driftRisk === 'blocked'
+                          ? 'Blocked'
+                          : selected.preflight?.iacManaged
+                            ? 'IaC Guarded'
+                            : 'Remediate'}
+                    </Button>
+                  </>
+                )}
+                {canRestore(selected) && (
                   <Button
-                    variant='outline'
                     size='sm'
-                    onClick={() => setConfirmState({ findings: [selected], action: 'ignore' })}
+                    variant='default'
+                    onClick={() => setConfirmState({ findings: [selected], action: 'restore' })}
                   >
-                    Ignore
+                    <RotateCcw className='me-1.5 size-3.5' />
+                    {selected.status === 'ignored' ? 'Un-ignore' : '1-Click Restore'}
                   </Button>
-                  <Button
-                    size='sm'
-                    variant={dryRun ? 'default' : 'destructive'}
-                    onClick={() => setConfirmState({ findings: [selected], action: 'approve' })}
-                  >
-                    {dryRun ? 'Preview remediation' : 'Remediate'}
-                  </Button>
-                </SheetFooter>
-              )}
+                )}
+              </SheetFooter>
             </>
           )}
         </SheetContent>
@@ -1179,37 +1572,80 @@ export function FindingsPage() {
       {/* Confirm Action AlertDialog */}
       <AlertDialog
         open={Boolean(confirmState)}
-        onOpenChange={(open) => !open && setConfirmState(null)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setConfirmState(null)
+            setTypedConfirm('')
+          }
+        }}
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>
-              {confirmState?.action === 'approve'
-                ? dryRun
-                  ? `Preview remediation (${confirmState.findings.length})`
-                  : `Confirm live remediation (${confirmState.findings.length})`
-                : `Ignore ${confirmState?.findings.length} finding(s)`}
+            <AlertDialogTitle className='flex items-center gap-2'>
+              <span>
+                {confirmState?.action === 'approve'
+                  ? dryRun
+                    ? `Preview remediation (${confirmState.findings.length})`
+                    : `Confirm live remediation (${confirmState.findings.length})`
+                  : confirmState?.action === 'quarantine'
+                    ? `Quarantine for 7 days (${confirmState.findings.length})`
+                    : confirmState?.action === 'restore'
+                      ? 'Confirm 1-click restore'
+                      : `Ignore ${confirmState?.findings.length} finding(s)`}
+              </span>
+              {isIrreversibleLive && (
+                <Badge variant='destructive' className='text-[10px]'>
+                  Irreversible
+                </Badge>
+              )}
             </AlertDialogTitle>
             <AlertDialogDescription asChild>
-              <div className='space-y-2 text-sm text-muted-foreground'>
+              <div className='space-y-3 text-sm text-muted-foreground'>
                 <div className='font-mono text-xs text-foreground'>
-                  {confirmState?.findings.length === 1
-                    ? confirmState.findings[0].resourceId
+                  {confirmTarget
+                    ? confirmTarget.resourceId
                     : `${confirmState?.findings.length} selected resources`}
                 </div>
-                <p>
+                <p className='text-xs leading-relaxed'>
                   {confirmState?.action === 'approve'
                     ? dryRun
                       ? 'Dry-run mode is enabled. No AWS resource will be modified; planned actions will be logged.'
-                      : 'WasteLens will take safety snapshots where applicable, then delete, release, or stop the selected resource(s).'
-                    : 'Selected finding(s) will be marked ignored and left untouched.'}
+                      : isIrreversibleLive
+                        ? 'Warning: Deleting/releasing Elastic IPs, Snapshots, or Load Balancers cannot be undone in AWS.'
+                        : 'WasteLens will take safety snapshots where applicable, then delete or stop the selected resource(s).'
+                    : confirmState?.action === 'quarantine'
+                      ? confirmTarget?.type === 'rds_idle'
+                        ? 'Stops the RDS instance and tags it for 7-day quarantine. Note: AWS automatically restarts stopped RDS instances after 7 days.'
+                        : 'Tags the resource with a 7-day grace period, snapshots EBS volumes, and stops idle EC2/RDS without deleting.'
+                      : confirmState?.action === 'restore'
+                        ? confirmTarget?.status === 'cleaned' && confirmTarget?.type === 'ebs_unattached'
+                          ? `Creates a new EBS volume from safety snapshot ${confirmTarget.snapshotId} (new Volume ID will be assigned).`
+                          : 'Removes quarantine tags and restarts stopped EC2/RDS instances, returning the finding to Open.'
+                        : 'Selected finding(s) will be marked ignored and carried forward across future scans.'}
                 </p>
+
+                {isProdLiveConfirm && (
+                  <div className='space-y-1.5 rounded-md border border-rose-500/40 bg-rose-500/5 p-3'>
+                    <div className='text-xs font-medium text-rose-600 dark:text-rose-400'>
+                      Production resource detected — type{' '}
+                      <code className='font-mono'>{prodConfirmTargetId}</code> to confirm:
+                    </div>
+                    <Input
+                      value={typedConfirm}
+                      onChange={(e) => setTypedConfirm(e.target.value)}
+                      placeholder={prodConfirmTargetId}
+                      className='h-8 font-mono text-xs'
+                      autoFocus
+                    />
+                  </div>
+                )}
               </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
+              disabled={confirmDisabled}
               onClick={handleConfirmAction}
               className={
                 confirmState?.action === 'approve' && !dryRun
@@ -1221,7 +1657,11 @@ export function FindingsPage() {
                 ? dryRun
                   ? 'Run preview'
                   : 'Remediate'
-                : 'Ignore'}
+                : confirmState?.action === 'quarantine'
+                  ? 'Quarantine (7d)'
+                  : confirmState?.action === 'restore'
+                    ? 'Restore now'
+                    : 'Ignore'}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

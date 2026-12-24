@@ -149,12 +149,33 @@ def handle_api(
     if method == "POST" and len(parts) == 3 and parts[0] == "findings":
         finding_id = unquote(parts[1])
         action = parts[2]
-        if action not in ("approve", "ignore"):
+        if action not in ("approve", "ignore", "quarantine", "restore"):
             return _response(404, {"error": "Unknown action"})
 
         item = _find_by_finding_id(findings_table, finding_id)
         if not item:
             return _response(404, {"error": f"Finding {finding_id} not found"})
+
+        item_dict = from_dynamodb(item)
+        fn_name = cleanup_function_name or os.environ.get("CLEANUP_FUNCTION_NAME")
+
+        if action in ("quarantine", "restore"):
+            if not fn_name:
+                return _response(503, {"error": "CLEANUP_FUNCTION_NAME is not configured"})
+            lambda_client = lambda_client or boto3.client("lambda")
+            resp = lambda_client.invoke(
+                FunctionName=fn_name,
+                InvocationType="RequestResponse",
+                Payload=json.dumps({**item_dict, "operation": action}).encode("utf-8"),
+            )
+            op_result = json.loads(resp["Payload"].read().decode("utf-8"))
+            new_status = item_dict.get("status")
+            if op_result.get("action") == "quarantined":
+                new_status = "quarantined"
+            elif op_result.get("action") == "restored":
+                new_status = op_result.get("newStatus", "open")
+            updated = {**item_dict, "status": new_status}
+            return _response(200, {"finding": updated, "result": op_result})
 
         new_status = "approved" if action == "approve" else "ignored"
         findings_table.update_item(
@@ -163,20 +184,27 @@ def handle_api(
             ExpressionAttributeNames={"#s": "status"},
             ExpressionAttributeValues={":s": new_status},
         )
-        updated = {**from_dynamodb(item), "status": new_status}
+        updated = {**item_dict, "status": new_status}
 
         cleanup_result = None
-        fn_name = cleanup_function_name or os.environ.get("CLEANUP_FUNCTION_NAME")
         if action == "approve" and fn_name:
             lambda_client = lambda_client or boto3.client("lambda")
             resp = lambda_client.invoke(
                 FunctionName=fn_name,
                 InvocationType="RequestResponse",
-                Payload=json.dumps(updated).encode("utf-8"),
+                Payload=json.dumps({**updated, "operation": "cleanup"}).encode("utf-8"),
             )
             cleanup_result = json.loads(resp["Payload"].read().decode("utf-8"))
             if cleanup_result and cleanup_result.get("action") == "cleaned":
                 updated["status"] = "cleaned"
+            elif cleanup_result and cleanup_result.get("action") == "blocked":
+                findings_table.update_item(
+                    Key={"pk": item["pk"], "sk": item["sk"]},
+                    UpdateExpression="SET #s = :s",
+                    ExpressionAttributeNames={"#s": "status"},
+                    ExpressionAttributeValues={":s": "open"},
+                )
+                updated["status"] = "open"
 
         return _response(200, {"finding": updated, "cleanup": cleanup_result})
 

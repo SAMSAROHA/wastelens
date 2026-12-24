@@ -21,9 +21,27 @@
 
 ## Why WasteLens?
 
-Companies routinely lose **10–30% of their AWS bill** to small, forgotten resources—unattached EBS volumes, unassociated Elastic IPs, orphaned snapshots, idle dev EC2 instances, unused load balancers, and zero-connection RDS databases. Each leak is too small to justify a dedicated engineering sprint, so they accumulate quietly.
+Companies routinely lose **10–30% of their AWS bill** to small, forgotten resources—unattached EBS volumes, unassociated Elastic IPs, orphaned snapshots, idle dev EC2 instances, unused load balancers, and zero-connection RDS databases. Standard tools (Trusted Advisor, Compute Optimizer, Vantage) stop at listing waste, so **80% of findings sit untouched** due to fear of breaking production, causing Terraform/CDK drift, or losing data permanently.
 
-**WasteLens** automates discovery across 6 AWS services, computes **deterministic monthly savings in Python** (never hallucinated by an LLM), enriches findings with **Amazon Bedrock** in production, and gives engineers a **Cognito-protected enterprise console** to preview or safely remediate waste with a single click.
+**WasteLens** solves that gap with a **safe, reversible, IaC-aware remediation engine**:
+- **Blast-Radius & IaC Drift Pre-Flight:** Detects **ClickOps vs. Terraform / CDK / CloudFormation** origins and runs live reverse-dependency checks (AMI references, Target Groups, Security Group CIDRs)—refusing blind API deletion on IaC-managed or blocked resources and generating exact IaC removal snippets instead.
+- **7-Day Quarantine + Expiry Sweeper + 1-Click Restore:** Stage resources in a 7-day grace period (`wastelens:quarantined-until`), auto-sweep expired items via `SweeperFn`, or roll back in one click (recreate EBS volumes from safety snapshots or restart stopped EC2/RDS).
+- **Multi-Signal Confidence Score (0–99) & Off-Hours Parking Simulator:** Transparent deterministic confidence breakdown plus a 3-preset EventBridge Scheduler parking calculator (up to **73% savings** without deleting dev/staging compute).
+- **Rescan-Safe Finding Lifecycle:** Ignored, quarantined, and restorable findings carry forward across rescans automatically.
+
+### Finding Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> open
+    open --> ignored
+    open --> quarantined: 7-day grace period
+    open --> cleaned: two-phase pre-flight pass
+    quarantined --> cleaned: SweeperFn / manual
+    quarantined --> open: 1-click restore
+    cleaned --> restored: EBS recreate from snapshot
+    ignored --> open: un-ignore
+```
 
 ---
 

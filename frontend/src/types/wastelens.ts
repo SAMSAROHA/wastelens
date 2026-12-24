@@ -16,6 +16,50 @@ export interface AppConfig {
   demoMode: boolean
 }
 
+export interface DependencyCheck {
+  kind: string
+  target: string
+  severity: 'warning' | 'blocker'
+  message: string
+}
+
+export interface ConfidenceSignal {
+  label: string
+  impact: number
+  detail: string
+}
+
+export interface ParkingOption {
+  id: string
+  label: string
+  savingsPct: number
+  monthlySavings: number
+  annualSavings: number
+  cronStop: string
+  cronStart: string
+}
+
+export interface ParkingEstimate {
+  recommendedId: string
+  options: ParkingOption[]
+}
+
+export interface PreflightInfo {
+  iacManaged: boolean
+  iacTool: 'clickops' | 'terraform' | 'cdk' | 'cloudformation' | string
+  iacStack: string
+  iacSnippet: string
+  dependencies: DependencyCheck[]
+  driftRisk: 'none' | 'warning' | 'blocked'
+  environment: string
+  owner: string
+  reversible: boolean
+  confidenceScore: number
+  confidenceBand: 'high' | 'medium' | 'low'
+  confidenceSignals: ConfidenceSignal[]
+  parkingEstimate?: ParkingEstimate | null
+}
+
 export interface Finding {
   findingId: string
   pk?: string
@@ -31,6 +75,11 @@ export interface Finding {
   aiStatus?: string
   status: string
   details?: Record<string, unknown>
+  preflight?: PreflightInfo
+  quarantineUntil?: string
+  quarantinedAt?: string
+  snapshotId?: string
+  restoredVolumeId?: string
   createdAt?: string
 }
 
@@ -69,15 +118,24 @@ export interface DigestPreview {
 }
 
 export interface CleanupResult {
-  action: 'dry_run' | 'cleaned' | 'skip'
+  action: 'dry_run' | 'cleaned' | 'skip' | 'blocked' | 'quarantined' | 'restored' | 'irreversible'
   wouldDo?: string[]
   snapshotId?: string
+  restoredVolumeId?: string
+  fromSnapshotId?: string
+  startedInstanceId?: string
+  startedDbInstanceId?: string
+  quarantineUntil?: string
+  newStatus?: string
   reason?: string
+  note?: string
+  iacSnippet?: string
 }
 
 export interface ActionResponse {
   finding: Finding
   cleanup?: CleanupResult | null
+  result?: CleanupResult | null
 }
 
 export interface PolicyConfig {

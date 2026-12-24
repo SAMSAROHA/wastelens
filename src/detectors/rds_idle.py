@@ -3,7 +3,8 @@ from datetime import UTC, datetime, timedelta
 
 import boto3
 
-from src.detectors.common import get_region, is_ignored
+from src.detectors.common import get_region, is_ignored, tags_to_dict
+from src.preflight import analyze_preflight
 from src.pricing import rds_monthly_cost
 
 DEFAULT_LOOKBACK_DAYS = 7
@@ -45,6 +46,7 @@ def find_idle_rds_instances(
             if db.get("DBInstanceStatus") != "available":
                 continue
             db_arn = db.get("DBInstanceArn", "")
+            tags = []
             if db_arn:
                 tags = rds.list_tags_for_resource(ResourceName=db_arn).get("TagList", [])
                 if is_ignored(tags):
@@ -57,18 +59,19 @@ def find_idle_rds_instances(
 
             instance_class = db.get("DBInstanceClass", "db.t3.medium")
             multi_az = bool(db.get("MultiAZ", False))
-            findings.append(
-                {
-                    "type": "rds_idle",
-                    "resourceId": db_id,
-                    "region": region,
-                    "monthlyCost": rds_monthly_cost(instance_class, multi_az=multi_az),
-                    "details": {
-                        "instanceClass": instance_class,
-                        "engine": db.get("Engine", "postgres"),
-                        "multiAz": multi_az,
-                        "maxConnections7d": int(max_conn),
-                    },
-                }
-            )
+            tag_map = tags_to_dict(tags)
+            finding = {
+                "type": "rds_idle",
+                "resourceId": db_id,
+                "region": region,
+                "monthlyCost": rds_monthly_cost(instance_class, multi_az=multi_az),
+                "details": {
+                    "instanceClass": instance_class,
+                    "engine": db.get("Engine", "postgres"),
+                    "multiAz": multi_az,
+                    "maxConnections7d": int(max_conn),
+                },
+            }
+            finding["preflight"] = analyze_preflight(finding, tags=tag_map)
+            findings.append(finding)
     return findings

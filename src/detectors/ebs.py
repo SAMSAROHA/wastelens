@@ -1,7 +1,8 @@
 """Detect unattached EBS volumes."""
 import boto3
 
-from src.detectors.common import get_region, is_ignored
+from src.detectors.common import get_region, is_ignored, tags_to_dict
+from src.preflight import analyze_preflight
 from src.pricing import ebs_monthly_cost
 
 
@@ -19,17 +20,19 @@ def find_unattached_volumes(ec2=None) -> list[dict]:
                 continue
             size_gb = vol["Size"]
             vol_type = vol.get("VolumeType", "gp3")
-            findings.append(
-                {
-                    "type": "ebs_unattached",
-                    "resourceId": vol["VolumeId"],
-                    "region": region,
-                    "monthlyCost": ebs_monthly_cost(size_gb, vol_type),
-                    "details": {
-                        "sizeGb": size_gb,
-                        "volumeType": vol_type,
-                        "availabilityZone": vol.get("AvailabilityZone", ""),
-                    },
-                }
-            )
+            tag_map = tags_to_dict(vol.get("Tags"))
+            finding = {
+                "type": "ebs_unattached",
+                "resourceId": vol["VolumeId"],
+                "region": region,
+                "monthlyCost": ebs_monthly_cost(size_gb, vol_type),
+                "details": {
+                    "name": tag_map.get("Name", ""),
+                    "sizeGb": size_gb,
+                    "volumeType": vol_type,
+                    "availabilityZone": vol.get("AvailabilityZone", ""),
+                },
+            }
+            finding["preflight"] = analyze_preflight(finding, tags=tag_map, ec2=ec2)
+            findings.append(finding)
     return findings
